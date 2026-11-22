@@ -1286,6 +1286,56 @@ module cache_cntrl #(
         end
     end
 
+    // -------------------------------------------------------------
+    // Miss-latency probe (M4, 2026-11-22). The acceptance measurement of the
+    // Linux plan's M6 (SDRAM bursts: <= 20 core cycles per clean miss).
+    // A CLEAN miss is a cached line refill with no dirty-victim writeback
+    // and no bypass. Its latency is counted from the cycle the FSM latches
+    // the miss (S_IDLE -> S_ARBITRATE; on an idle FSM that is the cycle
+    // after the tag answer revealed it) to S_UNSTALL, the cycle the
+    // response is pushed to the CPU-side queue -- i.e. the refill, the
+    // line commit and the tag write, everything the requester waits for
+    // beyond its hit latency. Simulation reads these flops hierarchically
+    // (sim_top / bist_tb print them); nothing in the design consumes them.
+    // -------------------------------------------------------------
+    logic [15:0] miss_cyc_q;  // cycles since the current miss was latched
+    logic wb_seen_q;  // the current miss wrote a dirty victim back
+    logic lat_early_q;  // latched before the SDRAM finished its power-up wait
+    logic [15:0] clean_lat_last_q, clean_lat_min_q, clean_lat_max_q;
+    logic [15:0] clean_cnt_q;
+    logic [31:0] clean_lat_sum_q;
+
+    always_ff @(posedge clk_i) begin
+        if (!rstn_i) begin
+            miss_cyc_q       <= '0;
+            wb_seen_q        <= 1'b0;
+            lat_early_q      <= 1'b0;
+            clean_lat_last_q <= '0;
+            clean_lat_min_q  <= '1;
+            clean_lat_max_q  <= '0;
+            clean_cnt_q      <= '0;
+            clean_lat_sum_q  <= '0;
+        end else begin
+            if (state_q == S_IDLE) begin
+                miss_cyc_q  <= 16'd1;
+                wb_seen_q   <= 1'b0;
+                // A miss latched during the 200 us power-up hold measures
+                // the hold, not the refill: excluded.
+                lat_early_q <= !init_done;
+            end else begin
+                miss_cyc_q <= miss_cyc_q + 1'b1;
+                if (state_q == S_WB_READ) wb_seen_q <= 1'b1;
+            end
+            if ((state_q == S_UNSTALL) && !byp_q && !wb_seen_q && !lat_early_q) begin
+                clean_lat_last_q <= miss_cyc_q;
+                clean_cnt_q      <= clean_cnt_q + 1'b1;
+                clean_lat_sum_q  <= clean_lat_sum_q + 32'(miss_cyc_q);
+                if (miss_cyc_q < clean_lat_min_q) clean_lat_min_q <= miss_cyc_q;
+                if (miss_cyc_q > clean_lat_max_q) clean_lat_max_q <= miss_cyc_q;
+            end
+        end
+    end
+
     // Line-aligned byte addresses: writeback targets the VICTIM's line
     // {victim_tag, set, offset 0} — NOT the missing address (that would
     // overwrite the missing line's own SDRAM location with victim data);

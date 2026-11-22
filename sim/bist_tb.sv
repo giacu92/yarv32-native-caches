@@ -120,6 +120,14 @@ module bist_tb;
         if (u_sdram.protocol_errors != 0)
             $display("[bist_tb] FAIL: %0d SDRAM protocol violation(s)", u_sdram.protocol_errors);
 
+        // Clean-miss latency probe (cache_cntrl, M4) at the board clock
+        // (50 MHz: this testbench runs fpga_top with the rPLL bypassed).
+        $display(
+            "[bist_tb] clean-miss latency: %0d misses, min %0d / avg %0d / max %0d core cycles",
+            u_dut.u_cache.clean_cnt_q, u_dut.u_cache.clean_lat_min_q,
+            (u_dut.u_cache.clean_cnt_q != 0) ? u_dut.u_cache.clean_lat_sum_q / 32'(u_dut.u_cache.clean_cnt_q) : 0,
+            u_dut.u_cache.clean_lat_max_q);
+
         if (bist_pass)
             $display("[bist_tb] PASS: self test passed at %0t (busy=%0b)", $time, bist_busy);
         else

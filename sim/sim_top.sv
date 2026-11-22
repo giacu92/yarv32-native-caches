@@ -1038,6 +1038,14 @@ module sim_top;
             $display("PASS  SDRAM: no protocol violations");
         end
 
+        // Clean-miss latency probe (cache_cntrl, M4): FSM latch -> unstall,
+        // in clk cycles of THIS testbench (100 MHz here; bist_tb runs the
+        // board's 50 MHz).
+        $display("INFO  clean-miss latency: %0d misses, min %0d / avg %0d / max %0d cycles",
+                 u_dut.clean_cnt_q, u_dut.clean_lat_min_q,
+                 (u_dut.clean_cnt_q != 0) ? u_dut.clean_lat_sum_q / 32'(u_dut.clean_cnt_q) : 0,
+                 u_dut.clean_lat_max_q);
+
         if (error_count == 0) $display("\n[sim_top] ALL CHECKS PASSED");
         else $display("\n[sim_top] %0d CHECK(S) FAILED", error_count);
 
