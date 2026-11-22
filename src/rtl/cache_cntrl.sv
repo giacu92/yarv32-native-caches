@@ -264,6 +264,11 @@ module cache_cntrl #(
 
     mem_req_t [N_CACHE-1:0][N_SLOT-1:0] skid_q;  // accepted requests (skid slots)
     logic [N_CACHE-1:0][N_SLOT-1:0] skid_valid_q;  // slot occupied
+    // Skid slots read through a selector, each mux built ONCE as an
+    // explicit 2:1 on constant indices (see "Skid read selectors" below).
+    mem_req_t [N_CACHE-1:0] rsp_req;  // rsp_req[c]
+    mem_req_t [N_CACHE-1:0] nc_req;  // nc_req[c]
+    mem_req_t latch_req;  // latch_req
     logic [N_CACHE-1:0][N_SLOT-1:0] slot_lookup_q;  // lookup launched for this slot
     logic [N_CACHE-1:0][N_SLOT-1:0] slot_rsp_q;  // this slot's tag answer arrives now
     logic [N_CACHE-1:0][N_SLOT-1:0] miss_seen_q;  // slot missed; waiting for FSM pickup
@@ -415,7 +420,7 @@ module cache_cntrl #(
             // its set and the victim way chosen for it. The tag macros'
             // rdata is only current while their rvalid pulses, so both are
             // consumed by the miss-pulse capture below, never sampled cold.
-            rsp_set[c] = skid_q[c][slot_rsp_sel[c]].addr[NBIT_OFFSET+:NBIT_SET_IDX];
+            rsp_set[c] = rsp_req[c].addr[NBIT_OFFSET+:NBIT_SET_IDX];
             rsp_victim_way[c] = NBIT_WAY'(rr_q[c][rsp_set[c]]);
             for (int i = N_WAY - 1; i >= 0; i--) begin
                 if ((c == 0) ? !itag_rsp[i].rdata[0] : !dtag_rsp[i].rdata[0]) begin
@@ -469,19 +474,19 @@ module cache_cntrl #(
     logic [N_CACHE-1:0] nc_csr_done;
     assign nc_csr_done[0] = nc_start[0] && (nc_tgt[0] == TGT_CSR);
     assign nc_csr_done[1] = nc_start[1] && (nc_tgt[1] == TGT_CSR);
-    assign csr_wr = nc_csr_done[1] && skid_q[1][nc_sel[1]].we && skid_q[1][nc_sel[1]].wstrb[0];
+    assign csr_wr         = nc_csr_done[1] && nc_req[1].we && nc_req[1].wstrb[0];
 
     // Bootrom: read-only, so a store to it retires with no side effect.
     logic [N_CACHE-1:0] nc_boot_wr;
-    assign nc_boot_wr[0] = nc_start[0] && (nc_tgt[0] == TGT_BOOT) && skid_q[0][nc_sel[0]].we;
-    assign nc_boot_wr[1] = nc_start[1] && (nc_tgt[1] == TGT_BOOT) && skid_q[1][nc_sel[1]].we;
+    assign nc_boot_wr[0] = nc_start[0] && (nc_tgt[0] == TGT_BOOT) && nc_req[0].we;
+    assign nc_boot_wr[1] = nc_start[1] && (nc_tgt[1] == TGT_BOOT) && nc_req[1].we;
 
     // Bootrom read: one macro, two ports. D wins ties, the same fixed
     // priority the miss FSM uses; the loser simply retries next cycle
     // (nc_start stays asserted until its own grant).
     logic [N_CACHE-1:0] boot_rd_req;
-    assign boot_rd_req[0] = nc_start[0] && (nc_tgt[0] == TGT_BOOT) && !skid_q[0][nc_sel[0]].we;
-    assign boot_rd_req[1] = nc_start[1] && (nc_tgt[1] == TGT_BOOT) && !skid_q[1][nc_sel[1]].we;
+    assign boot_rd_req[0] = nc_start[0] && (nc_tgt[0] == TGT_BOOT) && !nc_req[0].we;
+    assign boot_rd_req[1] = nc_start[1] && (nc_tgt[1] == TGT_BOOT) && !nc_req[1].we;
 
     assign nc_boot_go[1]  = boot_rd_req[1] && !boot_busy_q && bootr_rsp.wready;
     assign nc_boot_go[0]  = boot_rd_req[0] && !boot_busy_q && bootr_rsp.wready && !nc_boot_go[1];
@@ -490,7 +495,7 @@ module cache_cntrl #(
         bootr_req        = '0;
         bootr_req.valid  = |nc_boot_go;
         bootr_req.we     = 1'b0;
-        bootr_req.addr   = nc_boot_go[1] ? skid_q[1][nc_sel[1]].addr : skid_q[0][nc_sel[0]].addr;
+        bootr_req.addr   = nc_boot_go[1] ? nc_req[1].addr : nc_req[0].addr;
         bootr_req.rready = 1'b1;
     end
 
@@ -513,7 +518,7 @@ module cache_cntrl #(
     always_comb begin
         for (int c = 0; c < N_CACHE; c++) begin
             nc_free[c] = nc_csr_done[c] || nc_boot_wr[c] || boot_done_c[c];
-            nc_push[c] = boot_done_c[c] || (nc_csr_done[c] && !skid_q[c][nc_sel[c]].we);
+            nc_push[c] = boot_done_c[c] || (nc_csr_done[c] && !nc_req[c].we);
             nc_push_data[c] = boot_done_c[c] ?
                 bootr_rsp.rdata : {{(yarv32_cache_pkg::MEM_WIDTH - CSR_W) {1'b0}}, csr_q};
         end
@@ -525,7 +530,7 @@ module cache_cntrl #(
             boot_busy_q  <= 1'b0;
             boot_owner_q <= 1'b0;
         end else begin
-            if (csr_wr) csr_q <= skid_q[1][nc_sel[1]].wdata[CSR_W-1:0];
+            if (csr_wr) csr_q <= nc_req[1].wdata[CSR_W-1:0];
             if (|nc_boot_go) begin
                 boot_busy_q  <= 1'b1;
                 boot_owner_q <= nc_boot_go[1];
@@ -842,14 +847,27 @@ module cache_cntrl #(
         // into the victim way. CPU lookups for this cache are gated off in
         // that state (fsm_lookup_gate), so the mux below never has to
         // arbitrate two drivers.
-        if (fsm_itag_write) itag_req[fsm_victim_way] = fsm_tag_req;
+        //
+        // Written as a loop over CONSTANT way indices compared against the
+        // selector, never as req[sel] = ...: a dynamic-index write into a
+        // packed struct array is lowered (sv2v + yosys) to one wide
+        // priority mux per bit with a 32-bit index compare behind it, and
+        // these four blocks alone measured ~70% of cache_cntrl's coarse
+        // cells (M4, 2026-11-22). Same function, explicit 2:1 per way.
+        for (int w = 0; w < N_WAY; w++)
+        if (fsm_itag_write && (fsm_victim_way == NBIT_WAY'(w))) itag_req[w] = fsm_tag_req;
 
         // Posted store hit: set the dirty bit in the hit way's tag word the
         // same cycle the tag answer pulses (D-port is single-outstanding, so
         // no CPU lookup can be launching in this cycle). Else: miss-FSM tag
         // write as above.
-        if (dcache_store_hit) dtag_req[dhit_way] = dstore_tag_req;
-        else if (fsm_dtag_write) dtag_req[fsm_victim_way] = fsm_tag_req;
+        for (int w = 0; w < N_WAY; w++) begin
+            if (dcache_store_hit) begin
+                if (dhit_way == NBIT_WAY'(w)) dtag_req[w] = dstore_tag_req;
+            end else if (fsm_dtag_write && (fsm_victim_way == NBIT_WAY'(w))) begin
+                dtag_req[w] = fsm_tag_req;
+            end
+        end
     end
 
     // -------------------------------------------------------------
@@ -900,15 +918,22 @@ module cache_cntrl #(
 
         // Miss-FSM data-macro access: S_WB_READ reads the victim line out of
         // the victim way, S_UPDATE_TAG commits the refilled line into it.
-        if (fsm_imem_access) imem_req[fsm_victim_way] = fsm_way_req;
+        // (Constant-index form: see the tag-request block above.)
+        for (int w = 0; w < N_WAY; w++)
+        if (fsm_imem_access && (fsm_victim_way == NBIT_WAY'(w))) imem_req[w] = fsm_way_req;
 
         // Posted store hit: byte-strobe write into the hit way (see
         // dstore_way_req). Else: miss-FSM access as above. The two are
         // mutually exclusive: while the FSM owns a dcache miss its single
         // slot is occupied, so no dcache lookup (store hit included) can
         // pulse.
-        if (dcache_store_hit) dmem_req[dhit_way] = dstore_way_req;
-        else if (fsm_dmem_access) dmem_req[fsm_victim_way] = fsm_way_req;
+        for (int w = 0; w < N_WAY; w++) begin
+            if (dcache_store_hit) begin
+                if (dhit_way == NBIT_WAY'(w)) dmem_req[w] = dstore_way_req;
+            end else if (fsm_dmem_access && (fsm_victim_way == NBIT_WAY'(w))) begin
+                dmem_req[w] = fsm_way_req;
+            end
+        end
     end
 
     // -------------------------------------------------------------
@@ -1287,6 +1312,37 @@ module cache_cntrl #(
     end
 
     // -------------------------------------------------------------
+    // Skid read selectors (M4, 2026-11-22). Every read of a skid slot
+    // through a run-time selector goes through one of these, instead of
+    // skid_q[c][sel] written out at each use: sv2v + yosys lower each such
+    // dynamic index into its own shifter over the whole 4-slot array.
+    // N_SLOT is 2, so each is a 2:1 mux on constant indices.
+    // -------------------------------------------------------------
+    always_comb begin
+        for (int c = 0; c < N_CACHE; c++) begin
+            rsp_req[c] = (slot_rsp_sel[c] != '0) ? skid_q[c][1] : skid_q[c][0];
+            nc_req[c]  = (nc_sel[c] != '0) ? skid_q[c][1] : skid_q[c][0];
+        end
+        if (miss_sel) latch_req = (slot_miss_sel[1] != '0) ? skid_q[1][1] : skid_q[1][0];
+        else latch_req = (slot_miss_sel[0] != '0) ? skid_q[0][1] : skid_q[0][0];
+    end
+
+    // The request the FSM owns, read ONCE (2-bit dynamic index into the skid
+    // array) and shared by every FSM consumer below; it used to be indexed
+    // in seven places, each lowered to its own 556-bit shifter.
+    mem_req_t miss_req;
+    always_comb begin
+        unique case ({
+            req_sel_q, miss_slot_q
+        })
+            2'b00:   miss_req = skid_q[0][0];
+            2'b01:   miss_req = skid_q[0][1];
+            2'b10:   miss_req = skid_q[1][0];
+            default: miss_req = skid_q[1][1];
+        endcase
+    end
+
+    // -------------------------------------------------------------
     // Miss-latency probe (M4, 2026-11-22). The acceptance measurement of the
     // Linux plan's M6 (SDRAM bursts: <= 20 core cycles per clean miss).
     // A CLEAN miss is a cached line refill with no dirty-victim writeback
@@ -1359,10 +1415,8 @@ module cache_cntrl #(
     wire bp_last = ({28'd0, burst_cnt_q} == BP_WORDS - 1);
     wire [MEM_SIZE-1:2] bp_word_addr = {miss_addr_q[MEM_SIZE-1:3], bp_hi};
 
-    wire [3:0] bp_strb = bp_hi ? skid_q[req_sel_q][miss_slot_q].wstrb[7:4] :
-        skid_q[req_sel_q][miss_slot_q].wstrb[3:0];
-    wire [31:0] bp_wdata = bp_hi ? skid_q[req_sel_q][miss_slot_q].wdata[63:32] :
-        skid_q[req_sel_q][miss_slot_q].wdata[31:0];
+    wire [3:0] bp_strb = bp_hi ? miss_req.wstrb[7:4] : miss_req.wstrb[3:0];
+    wire [31:0] bp_wdata = bp_hi ? miss_req.wdata[63:32] : miss_req.wdata[31:0];
 
     // A store that strobes the whole word needs no read first; a partial
     // one is merged into the word just read back (the controller's dqm is
@@ -1413,7 +1467,7 @@ module cache_cntrl #(
                     // slot slot_miss_q; the FSM owns it until the miss
                     // completes.
                     req_sel_d   = miss_sel;
-                    miss_addr_d = skid_q[miss_sel][slot_miss_sel[miss_sel]].addr;
+                    miss_addr_d = latch_req.addr;
                     miss_slot_d = $clog2(N_SLOT)'(slot_miss_sel[miss_sel]);
                     // A bypass slot arrives through the same hand-off as a
                     // miss (miss_seen_q); this is what tells the two apart
@@ -1581,7 +1635,7 @@ module cache_cntrl #(
 
     // The missed request is a store: write-allocate — the line is committed
     // with the store already merged, so it lands dirty.
-    assign miss_is_store = skid_q[req_sel_q][miss_slot_q].we;
+    assign miss_is_store = miss_req.we;
 
     // The beat being committed (beat_q), with the store merged in when it is
     // the stored doubleword's beat: a fixed-position byte merge, no
@@ -1590,8 +1644,8 @@ module cache_cntrl #(
         commit_beat = line_buf_q[beat_q*MACRO_W+:MACRO_W];
         if (miss_is_store && (beat_q == miss_addr_q[NBIT_OFFSET-1:3])) begin
             for (int b = 0; b < MACRO_W / 8; b++) begin
-                if (skid_q[req_sel_q][miss_slot_q].wstrb[b]) begin
-                    commit_beat[b*8+:8] = skid_q[req_sel_q][miss_slot_q].wdata[b*8+:8];
+                if (miss_req.wstrb[b]) begin
+                    commit_beat[b*8+:8] = miss_req.wdata[b*8+:8];
                 end
             end
         end
@@ -1731,13 +1785,13 @@ module cache_cntrl #(
         dstore_way_req       = '0;
         dstore_way_req.valid = dcache_store_hit;
         dstore_way_req.we    = 1'b1;
-        dstore_way_req.addr  = skid_q[1][slot_rsp_sel[1]].addr;
+        dstore_way_req.addr  = rsp_req[1].addr;
         // Start from the line as it stands in the hit way, then overwrite
         // only the strobed bytes of the addressed doubleword.
         dstore_way_req.wdata = dcache_line;
         for (int b = 0; b < MACRO_W / 8; b++) begin
-            if (skid_q[1][slot_rsp_sel[1]].wstrb[b]) begin
-                dstore_way_req.wdata[b*8+:8] = skid_q[1][slot_rsp_sel[1]].wdata[b*8+:8];
+            if (rsp_req[1].wstrb[b]) begin
+                dstore_way_req.wdata[b*8+:8] = rsp_req[1].wdata[b*8+:8];
             end
         end
         dstore_way_req.wstrb = {(MACRO_W / 8) {1'b1}};
@@ -1748,7 +1802,7 @@ module cache_cntrl #(
         dstore_tag_req.we = 1'b1;
         dstore_tag_req.addr = {
             {(yarv32_cache_pkg::MEM_WIDTH - NBIT_SET_IDX - TAG_BYTES_W) {1'b0}},
-            skid_q[1][slot_rsp_sel[1]].addr[NBIT_OFFSET+:NBIT_SET_IDX],
+            rsp_req[1].addr[NBIT_OFFSET+:NBIT_SET_IDX],
             {TAG_BYTES_W{1'b0}}
         };
         // Same tag value as the hit (cmp_tag_q, by definition of the hit),
