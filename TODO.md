@@ -470,6 +470,72 @@ Open:
 - [ ] `cache_bist` does not exercise any of these paths, so the board self
   test still says nothing about them.
 
+## Phase 10 — Resource reduction for the Linux SoC (yarv-uc plan M4) — 2026-11-22
+
+Driver: in the yarv-uc Linux plan the cache must fit next to the core on
+the GW2AR-18. The first yosys estimate of `fpga_top` was **~34.8k logic
+cells and 36 BSRAM blocks**, which is more than the whole device.
+
+Measured with sv2v + yosys `synth_gowin` (yosys, not GowinSynthesis: trust
+the BSRAM/FF columns, read the LUT count as a range). "Flat" is the
+same flattened flow as `make lint-yosys`:
+
+| step | commit | flat logic cells (LUT+MUX2+ALU) | BSRAM | non-flat `cache_cntrl` cells |
+|---|---|---|---|---|
+| baseline (Phase 9) | 8f67d78 | ~34 840 (29 792 + 4 282 + 766) | 36 | 60 509 |
+| 64-bit data macros | c63238f | — | 12 | 52 754 |
+| constant-index requests + one mux per skid read | 14747b9 | **7 769** (6 432 + 988 + 349) | **12** | 25 621 |
+
+The flat figure includes the board top's bring-up blocks (`cache_bist`
+~244, `dbg_reporter` ~401, `dbg_uart_tx` ~51, non-flat figures) and the
+SDRAM controller (~245). The cache controller alone is therefore **~6.8k**.
+
+**Root cause, in two parts:**
+1. **256-bit data macros.** A GW2A block is at most 36 bits wide, so each
+   256-bit way macro cost 8 blocks whatever its depth (32 blocks for
+   16 KiB). The full line width also ran through the hit way mux, a
+   256→64 doubleword select, a store merge at a variable doubleword
+   offset, a 256→32 victim select, and a variable-offset commit merge.
+   The fix is 64-bit macros, with a line as four beats (see c63238f).
+2. **How dynamic indexing was written**, which was the larger part.
+   `imem_req[fsm_victim_way] = ...` (a write into a packed struct array
+   through a run-time index) and `skid_q[req_sel_q][miss_slot_q]`
+   (repeated at seven uses) are lowered by sv2v + yosys into per-bit
+   priority muxes with 32-bit index compares, and into whole-array
+   556-bit shifters. A coarse census (`proc; flatten; opt; wreduce`)
+   gave a weighted mux total of **191 731**. Constant-index loops and one
+   shared mux per selector brought it to **30 696**. Whether
+   GowinSynthesis suffers the same blow-up is unknown: it reads the
+   SystemVerilog directly. The rewritten form is cheaper for any tool
+   and behaviour-identical.
+
+**Clean-miss latency probe** (afd50f3): FSM latch → S_UNSTALL, clean
+refills only. Measured in `make bist` (the board's 50 MHz): **11 misses,
+min 78 / avg 82 / max 90 core cycles**. That is the M6 baseline. M6's
+target is ≤ 20.
+
+**Write-through / uncached D-side estimates (not committed, scratch
+hacks):**
+- Forcing every victim clean, which removes the writeback path (a C2
+  lower bound): **7 753** cells, the same as write-back.
+- Forcing the D port uncached (C3): 9 815. This hack did not prune the D
+  macros, so treat the number as unreliable.
+
+So with this controller architecture, the **write policy is not where
+the logic is**. The remaining ~6.8k is the shared request machinery
+(2-slot skids, response queues, uncached bootrom/CSR/bypass arbitration,
+per-slot victim capture, the round-robin array `rr_q[2][128]`),
+duplicated for I and D.
+
+- [ ] Get a GowinSynthesis resource table of 14747b9 (needs the Gowin
+  host). The yosys→Gowin ratio for this design is unknown.
+- [ ] If the real figure is still over the Linux-SoC budget (provisional
+  ~3.0k yosys cells), simplify the request machinery:
+  - an I-port skid of 1;
+  - drop the response queue (the CPU always has `rready=1`);
+  - `rr_q` to LUT-RAM, or a single global round-robin bit per cache;
+  - fold the bootrom/CSR/bypass paths into one uncached path.
+
 ## Phase 7 — Verification hardening
 
 - [ ] Test through the CPU-facing interface instead of hierarchical taps:
