@@ -174,10 +174,13 @@ module sim_top;
     // the merged line must keep SDRAM's high 4 bytes of that doubleword.
     localparam logic [22:0] ADDR_C_EV = 23'h4449A0;  // set 77, tag 0x444
 
-    // Data-macro word index (addr[NBIT_OFFSET +: NBIT_SET_IDX]): the data
-    // macros are indexed by the raw CPU address, one 256-bit word per set.
+    // Data-macro line index (addr[NBIT_OFFSET +: NBIT_SET_IDX]). The data
+    // macros are 64 bits wide since 2026-11-22: a line occupies LINE_BEATS
+    // consecutive words starting at set * LINE_BEATS (see load_line).
     localparam int DATA_WORD_I_HIT = int'(ADDR_I_HIT[NBIT_OFFSET+:NBIT_SET_IDX]);
     localparam int DATA_WORD_D_HIT = int'(ADDR_D_HIT[NBIT_OFFSET+:NBIT_SET_IDX]);
+
+    localparam int LINE_BEATS = 256 / 64;  // 64-bit beats per 32-byte line
 
     function automatic logic [NBIT_SET_IDX-1:0] set_of(input logic [22:0] addr);
         set_of = addr[NBIT_OFFSET+:NBIT_SET_IDX];
@@ -235,11 +238,13 @@ module sim_top;
         // Way 0 holds a valid tag for the hit addresses, way 1 stays invalid.
         u_dut.gen_way[0].u_itag.mem[set_of(ADDR_I_HIT)] = tag_word(ADDR_I_HIT);
         u_dut.gen_way[1].u_itag.mem[set_of(ADDR_I_HIT)] = {TAG_DATA_W{1'b0}};
-        u_dut.gen_way[0].u_icache.mem[DATA_WORD_I_HIT] = LINE_PATTERN;
+        for (int b = 0; b < LINE_BEATS; b++)
+        u_dut.gen_way[0].u_icache.mem[(DATA_WORD_I_HIT)*LINE_BEATS+b] = LINE_PATTERN[b*64+:64];
 
         u_dut.gen_way[0].u_dtag.mem[set_of(ADDR_D_HIT)] = tag_word(ADDR_D_HIT);
         u_dut.gen_way[1].u_dtag.mem[set_of(ADDR_D_HIT)] = {TAG_DATA_W{1'b0}};
-        u_dut.gen_way[0].u_dcache.mem[DATA_WORD_D_HIT] = LINE_PATTERN;
+        for (int b = 0; b < LINE_BEATS; b++)
+        u_dut.gen_way[0].u_dcache.mem[(DATA_WORD_D_HIT)*LINE_BEATS+b] = LINE_PATTERN[b*64+:64];
 
         // Phase-B miss set: a VALID tag whose value differs from the
         // requested one, so only the tag equality can rule out a hit.
@@ -251,7 +256,8 @@ module sim_top;
         // way 0 invalid.
         u_dut.gen_way[0].u_itag.mem[set_of(ADDR_I_WAY1)] = {TAG_DATA_W{1'b0}};
         u_dut.gen_way[1].u_itag.mem[set_of(ADDR_I_WAY1)] = tag_word(ADDR_I_WAY1);
-        u_dut.gen_way[1].u_icache.mem[DATA_WORD_I_WAY1] = LINE_PATTERN_W1;
+        for (int b = 0; b < LINE_BEATS; b++)
+        u_dut.gen_way[1].u_icache.mem[(DATA_WORD_I_WAY1)*LINE_BEATS+b] = LINE_PATTERN_W1[b*64+:64];
 
         // Phase-H D-miss set: BOTH ways valid, neither matching the
         // requested tag.
@@ -261,10 +267,12 @@ module sim_top;
         // Phase-V eviction set 77: way 0 = line A (tag 0x111), way 1 = a
         // valid filler line (tag 0x333, clean). Both valid, so the eviction
         // victim is the round-robin pointer (way 0 first — line A).
-        u_dut.gen_way[0].u_dtag.mem[set_of(ADDR_A_EV)] = tag_word_v(11'h111);
-        u_dut.gen_way[1].u_dtag.mem[set_of(ADDR_A_EV)] = tag_word_v(11'h333);
-        u_dut.gen_way[0].u_dcache.mem[set_of(ADDR_A_EV)] = LINE_PATTERN;
-        u_dut.gen_way[1].u_dcache.mem[set_of(ADDR_A_EV)] = LINE_PATTERN_W1;
+        u_dut.gen_way[0].u_dtag.mem[set_of(ADDR_A_EV)]    = tag_word_v(11'h111);
+        u_dut.gen_way[1].u_dtag.mem[set_of(ADDR_A_EV)]    = tag_word_v(11'h333);
+        for (int b = 0; b < LINE_BEATS; b++)
+        u_dut.gen_way[0].u_dcache.mem[(set_of(ADDR_A_EV))*LINE_BEATS+b] = LINE_PATTERN[b*64+:64];
+        for (int b = 0; b < LINE_BEATS; b++)
+        u_dut.gen_way[1].u_dcache.mem[(set_of(ADDR_A_EV))*LINE_BEATS+b] = LINE_PATTERN_W1[b*64+:64];
     end
 
     // Watchdog budget: the 200 us SDRAM power-up wait (20 000 cycles at
