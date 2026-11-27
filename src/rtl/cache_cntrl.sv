@@ -358,7 +358,12 @@ module cache_cntrl #(
     // tag macro overwrites rdata_q). Round-robin victim selection per set:
     // prefer an invalid way, else the rr pointer, which advances on every
     // miss of that set.
-    logic [N_CACHE-1:0][N_SETS-1:0] rr_q;
+    // Round-robin victim pointer, one bit per set (M4b step B): held in a
+    // small synchronous-read memory per cache (gen_rr, below) rather than
+    // in N_SETS flops behind an N_SETS:1 read mux. Read at LOOKUP LAUNCH
+    // into rr_rd_q -- the same one-cycle-ahead registration cmp_tag_q gets
+    // -- so the value is ready at the tag answer; toggled at a miss answer.
+    logic [N_CACHE-1:0] rr_rd_q;
     logic [N_CACHE-1:0][N_SLOT-1:0][NBIT_WAY-1:0] victim_way_q;
     logic [N_CACHE-1:0][N_SLOT-1:0] victim_valid_q;
     logic [N_CACHE-1:0][N_SLOT-1:0] victim_dirty_q;
@@ -432,7 +437,7 @@ module cache_cntrl #(
             // rdata is only current while their rvalid pulses, so both are
             // consumed by the miss-pulse capture below, never sampled cold.
             rsp_set[c] = rsp_req[c].addr[NBIT_OFFSET+:NBIT_SET_IDX];
-            rsp_victim_way[c] = NBIT_WAY'(rr_q[c][rsp_set[c]]);
+            rsp_victim_way[c] = NBIT_WAY'(rr_rd_q[c]);
             for (int i = N_WAY - 1; i >= 0; i--) begin
                 if ((c == 0) ? !itag_rsp[i].rdata[0] : !dtag_rsp[i].rdata[0]) begin
                     rsp_victim_way[c] = NBIT_WAY'(i);
@@ -766,6 +771,27 @@ module cache_cntrl #(
         else if (!tag_init_done) tag_init_cnt_q <= tag_init_cnt_q + 1'b1;
     end
 
+    // Round-robin memories (see rr_rd_q). No reset port -- the sweep above
+    // writes every set to 0 while the ports are held, exactly as it clears
+    // the tags, so the first victim of every set is way 0. A lookup
+    // launched in the cycle a miss toggles the same set reads the old bit;
+    // that only shifts the replacement order, never correctness (the
+    // victim is always a way of the right set).
+    genvar gc;
+    generate
+        for (gc = 0; gc < N_CACHE; gc++) begin : gen_rr
+            (* ram_style = "distributed" *) (* syn_ramstyle = "distributed_ram" *)
+            logic rr_mem[N_SETS];
+            wire rr_we = !tag_init_done || (cache_rsp_pulse[gc] && !cache_hit_pulse[gc]);
+            wire [NBIT_SET_IDX-1:0] rr_wa = !tag_init_done ? tag_init_set : rsp_set[gc];
+            wire rr_wd = tag_init_done && !rr_rd_q[gc];
+            always_ff @(posedge clk_i) begin
+                if (rr_we) rr_mem[rr_wa] <= rr_wd;
+                if (cache_lookup_go[gc]) rr_rd_q[gc] <= rr_mem[set_idx[gc]];
+            end
+        end
+    endgenerate
+
     // SDRAM power-up hold: the controller's reset is released only after
     // SDRAM_INIT_US of stable clock (see the parameter). The counter is
     // sized from the same CLK_FREQ_MHZ that spaces the refreshes, so both
@@ -1066,7 +1092,6 @@ module cache_cntrl #(
                 rq_cnt_q[c]          <= '0;
                 cmp_tag_q[c]         <= '0;
                 cmp_we_q[c]          <= 1'b0;
-                rr_q[c]              <= '0;
                 victim_way_q[c][0]   <= '0;
                 victim_way_q[c][1]   <= '0;
                 victim_valid_q[c][0] <= 1'b0;
@@ -1132,7 +1157,6 @@ module cache_cntrl #(
                         victim_tag_q[c][slot_rsp_sel[c]] <= (c == 0) ?
                             itag_rsp[rsp_victim_way[c]].rdata[2+:TAG_FIELD_W] :
                             dtag_rsp[rsp_victim_way[c]].rdata[2+:TAG_FIELD_W];
-                        rr_q[c][rsp_set[c]] <= ~rr_q[c][rsp_set[c]];
                     end
                 end
 
