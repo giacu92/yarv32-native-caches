@@ -277,7 +277,7 @@ module sim_top;
 
     // Watchdog budget: the 200 us SDRAM power-up wait (20 000 cycles at
     // this 100 MHz clock) plus the test itself.
-    localparam int N_CYCLES = 40000;
+    localparam int N_CYCLES = 80000;
     integer error_count;
     integer wait_rsp;
     integer wait_fsm;
@@ -366,8 +366,83 @@ module sim_top;
         @(posedge clk);
     endtask
 
+    // -----------------------------------------------------------------
+    // I-port in-order checking (Phase O). The native protocol is in order:
+    // the CPU's fetch matches responses to requests by COUNT (it even drops
+    // the responses of killed requests that way), so every accepted read
+    // must come back in accept order. The monitor logs every I response
+    // popped while o_mon is set; i_stream issues back-to-back reads with
+    // rready held high, the way the fetch stage does.
+    // -----------------------------------------------------------------
+    bit          o_mon;
+    logic [63:0] o_rsp   [8];
+    int          o_rsp_n;
+    always @(posedge clk) begin
+        if (o_mon && icache_rsp.rvalid && icache_req.rready) begin
+            if (o_rsp_n < 8) o_rsp[o_rsp_n] = icache_rsp.rdata;
+            o_rsp_n = o_rsp_n + 1;
+        end
+    end
+
+    task automatic i_stream(input logic [22:0] a0, input logic [22:0] a1, input logic [22:0] a2,
+                            input logic [22:0] a3, input int n);
+        logic [22:0] addrs[4];
+        int guard;
+        addrs             = '{a0, a1, a2, a3};
+        icache_req.rready = 1'b1;
+        icache_req.we     = 1'b0;
+        for (int i = 0; i < n; i++) begin
+            icache_req.valid = 1'b1;
+            icache_req.addr  = {{(64 - 23) {1'b0}}, addrs[i]};
+            guard            = 0;
+            while (!icache_rsp.wready && guard < 4000) begin
+                @(posedge clk);
+                guard = guard + 1;
+            end
+            @(posedge clk);  // accepted at this edge
+        end
+        icache_req.valid = 1'b0;
+        guard            = 0;
+        while (o_rsp_n < n && guard < 4000) begin
+            @(posedge clk);
+            guard = guard + 1;
+        end
+        repeat (2) @(posedge clk);
+    endtask
+
+    // Expected doubleword at any SDRAM address (the model's backing pattern).
+    function automatic logic [63:0] sdram_dw(input logic [22:0] a);
+        sdram_dw = {sdram_word({a[22:3], 3'b100}), sdram_word({a[22:3], 3'b000})};
+    endfunction
+
+    task automatic o_check(input string tag, input logic [22:0] a0, input logic [22:0] a1,
+                           input logic [22:0] a2, input logic [22:0] a3, input int n);
+        logic [22:0] addrs[4];
+        logic ok;
+        addrs = '{a0, a1, a2, a3};
+        ok    = (o_rsp_n == n);
+        for (int i = 0; i < n; i++) if (o_rsp[i] !== sdram_dw(addrs[i])) ok = 1'b0;
+        if (!ok) begin
+            error_count = error_count + 1;
+            $display("FAIL  %s: I responses out of order or wrong (%0d of %0d):", tag, o_rsp_n, n);
+            for (int i = 0; i < n; i++)
+            $display("        req %06h expect %h got %h", addrs[i], sdram_dw(addrs[i]), o_rsp[i]);
+        end else begin
+            $display("PASS  %s: %0d I responses in accept order", tag, n);
+        end
+    endtask
+
+    // Phase-O addresses: lines in sets no other phase touches.
+    localparam logic [22:0] ADDR_O_HIT = 23'h1A0CA0;  // set 101, primed into the cache
+    localparam logic [22:0] ADDR_O_M1 = 23'h2B0C80;  // set 100, misses (O1)
+    localparam logic [22:0] ADDR_O_M2 = 23'h3C0CC0;  // set 102, misses (O2)
+    localparam logic [22:0] ADDR_O_M3 = 23'h4D0CE0;  // set 103, misses (O3)
+    localparam logic [22:0] ADDR_O_DM = 23'h5E0D00;  // set 104, D-port miss traffic
+
     initial begin
         error_count = 0;
+        o_mon       = 1'b0;
+        o_rsp_n     = 0;
         rstn        = 1'b0;
         icache_req  = '0;
         dcache_req  = '0;
@@ -1026,6 +1101,58 @@ module sim_top;
         end else begin
             $display("PASS  Z3: clearing bypass restores the cached path (%h)", rd_d);
         end
+
+        // ---- Phase O: I-port response ORDER across misses (2026-11-27).
+        // Found by the SoC integration: with two reads outstanding the
+        // I-port answered out of order, because skid slots are a free list
+        // (a younger request can sit in slot 0) and the miss FSM took the
+        // lowest-INDEX missed slot instead of the oldest. Every case below
+        // is checked against accept order, with rready held high.
+        // ----
+        // Prime a line so ADDR_O_HIT is a hit.
+        i_load({41'd0, ADDR_O_HIT[22:5], 5'd0}, rd_d, ok_d);
+        repeat (4) @(posedge clk);
+
+        // O1: hit (slot 0, frees at once), miss on line M1 dw0 (slot 1),
+        // then M1 dw1 -- which lands in slot 0, i.e. the YOUNGER request in
+        // the LOWER slot. A concurrent D-port miss keeps the FSM busy so
+        // both I misses are waiting when it comes back.
+        o_rsp_n = 0;
+        o_mon   = 1'b1;
+        fork
+            d_access({41'd0, ADDR_O_DM}, 1'b0, '0, 8'h00, rd_d, ok_d);
+            begin
+                repeat (2) @(posedge clk);
+                i_stream(ADDR_O_HIT, ADDR_O_M1, ADDR_O_M1 + 23'd8, 23'd0, 3);
+            end
+        join
+        o_mon = 1'b0;
+        o_check("O1 miss + same-line miss behind D traffic", ADDR_O_HIT, ADDR_O_M1,
+                ADDR_O_M1 + 23'd8, 23'd0, 3);
+
+        // O2: a hit to another line queued behind a miss must not overtake.
+        o_rsp_n = 0;
+        o_mon   = 1'b1;
+        i_stream(ADDR_O_HIT, ADDR_O_M2, ADDR_O_HIT + 23'd8, 23'd0, 3);
+        o_mon = 1'b0;
+        o_check("O2 hit queued behind a miss", ADDR_O_HIT, ADDR_O_M2, ADDR_O_HIT + 23'd8, 23'd0, 3);
+
+        // O3: the CoreMark rotation -- a leading hit puts the miss in slot 1,
+        // its same-line follower lands in slot 0 (younger, lower index),
+        // then a hit to a different line follows, all in flight in that
+        // order, with the FSM held busy by D traffic.
+        o_rsp_n = 0;
+        o_mon   = 1'b1;
+        fork
+            d_access({41'd0, ADDR_O_DM + 23'h1000}, 1'b0, '0, 8'h00, rd_d, ok_d);
+            begin
+                repeat (2) @(posedge clk);
+                i_stream(ADDR_O_HIT + 23'd24, ADDR_O_M3, ADDR_O_M3 + 23'd8, ADDR_O_HIT + 23'd16, 4);
+            end
+        join
+        o_mon = 1'b0;
+        o_check("O3 miss + same-line follower + other-line hit", ADDR_O_HIT + 23'd24, ADDR_O_M3,
+                ADDR_O_M3 + 23'd8, ADDR_O_HIT + 23'd16, 4);
 
         // The SDRAM model counts protocol violations (power-up window, MRS
         // before access, tRP / tRFC / tRCD). They are failures: a run that

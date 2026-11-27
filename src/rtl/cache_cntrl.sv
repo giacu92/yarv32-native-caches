@@ -264,6 +264,12 @@ module cache_cntrl #(
 
     mem_req_t [N_CACHE-1:0][N_SLOT-1:0] skid_q;  // accepted requests (skid slots)
     logic [N_CACHE-1:0][N_SLOT-1:0] skid_valid_q;  // slot occupied
+    // Which slot holds the OLDER request while both are occupied. Slots are
+    // reused as a free list, so slot index says nothing about age: a younger
+    // request lands in slot 0 whenever slot 0 frees first. Every decision
+    // that orders responses must use this bit, never the index (2026-11-27,
+    // the I-port out-of-order bug found by the SoC integration).
+    logic [N_CACHE-1:0] old_slot_q;
     // Skid slots read through a selector, each mux built ONCE as an
     // explicit 2:1 on constant indices (see "Skid read selectors" below).
     mem_req_t [N_CACHE-1:0] rsp_req;  // rsp_req[c]
@@ -414,7 +420,14 @@ module cache_cntrl #(
             else if (slot_rsp_q[c][1]) slot_rsp_sel[c] = 1;
             else slot_rsp_sel[c] = 0;
 
-            if (skid_valid_q[c][0] && miss_seen_q[c][0]) slot_miss_sel[c] = 0;
+            // FSM pickup: the OLDEST waiting miss. With both slots waiting
+            // (two misses, e.g. two doublewords of one missing line) the
+            // index-first choice served the younger one first and its
+            // response took the older request's place in the queue.
+            if ((skid_valid_q[c][0] && miss_seen_q[c][0]) &&
+                (skid_valid_q[c][1] && miss_seen_q[c][1]))
+                slot_miss_sel[c] = old_slot_q[c];
+            else if (skid_valid_q[c][0] && miss_seen_q[c][0]) slot_miss_sel[c] = 0;
             else if (skid_valid_q[c][1] && miss_seen_q[c][1]) slot_miss_sel[c] = 1;
             else slot_miss_sel[c] = 0;
 
@@ -1075,6 +1088,7 @@ module cache_cntrl #(
                 skid_q[c][1]         <= '0;
                 skid_valid_q[c][0]   <= 1'b0;
                 skid_valid_q[c][1]   <= 1'b0;
+                old_slot_q[c]        <= 1'b0;
                 slot_lookup_q[c][0]  <= 1'b0;
                 slot_lookup_q[c][1]  <= 1'b0;
                 slot_rsp_q[c][0]     <= 1'b0;
@@ -1105,15 +1119,20 @@ module cache_cntrl #(
             for (int c = 0; c < N_CACHE; c++) begin
                 // Accept: fill the first free slot (wready guarantees one).
                 if (cache_accept[c]) begin
-                    skid_q[c][slot_free[c]]        <= acc_req[c];
-                    skid_valid_q[c][slot_free[c]]  <= 1'b1;
+                    skid_q[c][slot_free[c]] <= acc_req[c];
+                    // The new request is the younger one if the other slot
+                    // is still occupied (and not being freed this cycle by
+                    // anything but the accept itself); otherwise it is the
+                    // only, hence oldest, request.
+                    old_slot_q[c] <= skid_valid_q[c][~slot_free[c]] ? ~slot_free[c] : slot_free[c];
+                    skid_valid_q[c][slot_free[c]] <= 1'b1;
                     slot_lookup_q[c][slot_free[c]] <= 1'b0;
-                    slot_rsp_q[c][slot_free[c]]    <= 1'b0;
-                    miss_seen_q[c][slot_free[c]]   <= 1'b0;
-                    slot_miss_q[c][slot_free[c]]   <= 1'b0;
+                    slot_rsp_q[c][slot_free[c]] <= 1'b0;
+                    miss_seen_q[c][slot_free[c]] <= 1'b0;
+                    slot_miss_q[c][slot_free[c]] <= 1'b0;
                     // Target decoded from the address (and the bypass bit
                     // as it stands NOW) and frozen for the slot's lifetime.
-                    slot_tgt_q[c][slot_free[c]]    <= acc_tgt[c];
+                    slot_tgt_q[c][slot_free[c]] <= acc_tgt[c];
                 end
 
                 // Uncached slot started: the bootrom read has been launched,
