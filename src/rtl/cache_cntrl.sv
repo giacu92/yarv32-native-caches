@@ -640,7 +640,8 @@ module cache_cntrl #(
     mem_req_t [N_CACHE-1:0] cache_req;
 
     always_comb begin
-        for (int c = 0; c < N_CACHE; c++) cache_req[c] = skid_q[c][slot_lookup_sel[c]];
+        cache_req[0] = (slot_lookup_sel[0] != '0) ? skid_q[0][1] : skid_q[0][0];
+        cache_req[1] = skid_q[1][0];
     end
 
     // Lookup issue: exactly one tag+data macro lookup per accepted request
@@ -1037,39 +1038,45 @@ module cache_cntrl #(
     // imem_rsp_q/dmem_rsp_q stage one cycle later. If miss, discard read
     // data.
     // -------------------------------------------------------------
+    // One address and one write-data value per CACHE, shared by its ways;
+    // only valid / we are per way (M4b, 2026-11-27). The three requesters of
+    // a cache's macros never overlap: lookups are gated while the FSM owns
+    // the macros (fsm_lookup_gate), and a posted D store hit cannot pulse
+    // while the FSM services a D miss (the D port's single slot is the
+    // miss). A write is always a whole doubleword (BYTE_WRITE 0).
+    logic [yarv32_cache_pkg::MEM_WIDTH-1:0] imem_addr, dmem_addr;
+
     always_comb begin
-        for (int i = 0; i < N_WAY; i++) begin
-            imem_req[i]        = '0;
-            imem_req[i].valid  = cache_lookup_go[0];
-            imem_req[i].we     = 1'b0;  // lookup only, imem write handled by refill FSM
-            imem_req[i].wstrb  = '0;  // lookup only, wstrb muxing for hits is TODO
-            imem_req[i].addr   = cache_req[0].addr;
-            imem_req[i].rready = 1'b1;
+        imem_addr = fsm_imem_access ? fsm_way_req.addr : cache_req[0].addr;
+        dmem_addr = dcache_store_hit ? dstore_way_req.addr :
+            fsm_dmem_access ? fsm_way_req.addr : cache_req[1].addr;
 
-            dmem_req[i]        = '0;
-            dmem_req[i].valid  = cache_lookup_go[1];
-            dmem_req[i].we     = 1'b0;  // lookup only; writes come from the store path / FSM
-            dmem_req[i].wstrb  = '0;
-            dmem_req[i].addr   = cache_req[1].addr;
-            dmem_req[i].rready = 1'b1;
-        end
-
-        // Miss-FSM data-macro access: S_WB_READ reads the victim line out of
-        // the victim way, S_REFILL_WAIT commits the refilled line into it.
-        // (Constant-index form: see the tag-request block above.)
-        for (int w = 0; w < N_WAY; w++)
-        if (fsm_imem_access && (fsm_victim_way == NBIT_WAY'(w))) imem_req[w] = fsm_way_req;
-
-        // Posted store hit: byte-strobe write into the hit way (see
-        // dstore_way_req). Else: miss-FSM access as above. The two are
-        // mutually exclusive: while the FSM owns a dcache miss its single
-        // slot is occupied, so no dcache lookup (store hit included) can
-        // pulse.
         for (int w = 0; w < N_WAY; w++) begin
+            imem_req[w]        = '0;
+            imem_req[w].addr   = imem_addr;
+            imem_req[w].wdata  = fsm_way_req.wdata;
+            imem_req[w].wstrb  = {(MACRO_W / 8) {1'b1}};
+            imem_req[w].rready = 1'b1;
+            if (fsm_imem_access) begin
+                imem_req[w].valid = fsm_way_req.valid && (fsm_victim_way == NBIT_WAY'(w));
+                imem_req[w].we    = fsm_way_req.we;
+            end else begin
+                imem_req[w].valid = cache_lookup_go[0];
+            end
+
+            dmem_req[w]        = '0;
+            dmem_req[w].addr   = dmem_addr;
+            dmem_req[w].wdata  = dcache_store_hit ? dstore_way_req.wdata : fsm_way_req.wdata;
+            dmem_req[w].wstrb  = {(MACRO_W / 8) {1'b1}};
+            dmem_req[w].rready = 1'b1;
             if (dcache_store_hit) begin
-                if (dhit_way == NBIT_WAY'(w)) dmem_req[w] = dstore_way_req;
-            end else if (fsm_dmem_access && (fsm_victim_way == NBIT_WAY'(w))) begin
-                dmem_req[w] = fsm_way_req;
+                dmem_req[w].valid = (dhit_way == NBIT_WAY'(w));
+                dmem_req[w].we    = 1'b1;
+            end else if (fsm_dmem_access) begin
+                dmem_req[w].valid = fsm_way_req.valid && (fsm_victim_way == NBIT_WAY'(w));
+                dmem_req[w].we    = fsm_way_req.we;
+            end else begin
+                dmem_req[w].valid = cache_lookup_go[1];
             end
         end
     end
@@ -1235,8 +1242,11 @@ module cache_cntrl #(
                         victim_way_q[c][slot_rsp_sel[c]] <= NBIT_WAY'(rsp_victim_way[c]);
                         victim_valid_q[c][slot_rsp_sel[c]] <= (c == 0) ? itag_rsp[
                             rsp_victim_way[c]].rdata[0] : dtag_rsp[rsp_victim_way[c]].rdata[0];
-                        victim_dirty_q[c][slot_rsp_sel[c]] <= (c == 0) ? itag_rsp[
-                            rsp_victim_way[c]].rdata[1] : dtag_rsp[rsp_victim_way[c]].rdata[1];
+                        // The I cache is never dirty (its tag's dirty bit
+                        // is always written 0), so only the D side records
+                        // one: the I-side writeback logic folds away.
+                        victim_dirty_q[c][slot_rsp_sel[c]] <= (c == 0) ? 1'b0 :
+                            dtag_rsp[rsp_victim_way[c]].rdata[1];
                         victim_tag_q[c][slot_rsp_sel[c]] <= (c == 0) ?
                             itag_rsp[rsp_victim_way[c]].rdata[2+:TAG_FIELD_W] :
                             dtag_rsp[rsp_victim_way[c]].rdata[2+:TAG_FIELD_W];
@@ -1431,7 +1441,11 @@ module cache_cntrl #(
     // Word counter: SDRAM words of a burst (0 .. BURST_LEN-1), or the
     // writeback copy step (0 .. BEATS) in S_WB_READ.
     logic [3:0] burst_cnt_q, burst_cnt_d;
-    logic [DATA_WIDTH-1:0] line_buf_q, line_buf_d;  // staged/assembled cache line
+    // No line buffer (M4b, 2026-11-27): a refill commits each beat into the
+    // victim way as it completes and a writeback streams straight off the
+    // victim way's registered output, so only two small registers remain.
+    logic [yarv32_cache_pkg::MEM_WIDTH-1:0] rsp_q, rsp_d;  // response / bypass doubleword
+    logic [31:0] lo_q, lo_d;  // low word of the refill beat in progress
     logic [yarv32_cache_pkg::MEM_WIDTH-1:0] miss_addr_q, miss_addr_d;
     logic [$clog2(N_SLOT)-1:0] miss_slot_q, miss_slot_d;  // skid slot the FSM owns
     logic byp_q, byp_d;  // the latched slot is a cache-bypass access
@@ -1460,7 +1474,8 @@ module cache_cntrl #(
             state_q     <= S_IDLE;
             req_sel_q   <= 1'b0;
             burst_cnt_q <= '0;
-            line_buf_q  <= '0;
+            rsp_q       <= '0;
+            lo_q        <= '0;
             miss_addr_q <= '0;
             miss_slot_q <= '0;
             byp_q       <= 1'b0;
@@ -1472,7 +1487,8 @@ module cache_cntrl #(
             state_q     <= state_d;
             req_sel_q   <= req_sel_d;
             burst_cnt_q <= burst_cnt_d;
-            line_buf_q  <= line_buf_d;
+            rsp_q       <= rsp_d;
+            lo_q        <= lo_d;
             miss_addr_q <= miss_addr_d;
             miss_slot_q <= miss_slot_d;
             byp_q       <= byp_d;
@@ -1616,7 +1632,7 @@ module cache_cntrl #(
     logic [31:0] bp_wr_data;
 
     always_comb begin
-        bp_wr_data = bp_hi ? line_buf_q[63:32] : line_buf_q[31:0];
+        bp_wr_data = bp_hi ? rsp_q[63:32] : rsp_q[31:0];
         for (int b = 0; b < 4; b++) begin
             if (bp_strb[b]) bp_wr_data[b*8+:8] = bp_wdata[b*8+:8];
         end
@@ -1626,27 +1642,30 @@ module cache_cntrl #(
 
     always_comb begin
         // defaults: hold state / datapath
-        state_d        = state_q;
-        req_sel_d      = req_sel_q;
-        burst_cnt_d    = burst_cnt_q;
-        line_buf_d     = line_buf_q;
-        miss_addr_d    = miss_addr_q;
-        miss_slot_d    = miss_slot_q;
-        byp_d          = byp_q;
-        fi_d           = fi_q;
-        fi_set_d       = fi_set_q;
-        fi_way_d       = fi_way_q;
-        fi_tag_d       = fi_tag_q;
+        state_d = state_q;
+        req_sel_d = req_sel_q;
+        burst_cnt_d = burst_cnt_q;
+        rsp_d = rsp_q;
+        lo_d = lo_q;
+        miss_addr_d = miss_addr_q;
+        miss_slot_d = miss_slot_q;
+        byp_d = byp_q;
+        fi_d = fi_q;
+        fi_set_d = fi_set_q;
+        fi_way_d = fi_way_q;
+        fi_tag_d = fi_tag_q;
 
-        sdram_rd_en    = 1'b0;
-        sdram_wr_en    = 1'b0;
+        sdram_rd_en = 1'b0;
+        sdram_wr_en = 1'b0;
         sdram_wr_burst = !byp_q;
-        // Writeback: the victim line base, streamed out of line_buf_q word
-        // by word (burst_cnt_q = the word the controller takes next). A
-        // bypass addresses the CPU doubleword's words directly.
-        sdram_wr_addr  = byp_q ? bp_word_addr : wb_byte_addr[MEM_SIZE-1:2];
-        sdram_wr_data  = byp_q ? bp_wr_data : line_buf_q[burst_cnt_q[2:0]*32+:32];
-        sdram_rd_addr  = byp_q ? bp_rd_addr : refill_byte_addr[MEM_SIZE-1:2];
+        // Writeback: the victim line base, streamed word by word straight
+        // off the victim way's registered output, which holds the beat of
+        // word burst_cnt_q (the word the controller takes next). A bypass
+        // addresses the CPU doubleword's words directly.
+        sdram_wr_addr = byp_q ? bp_word_addr : wb_byte_addr[MEM_SIZE-1:2];
+        sdram_wr_data = byp_q ?
+            bp_wr_data : (burst_cnt_q[0] ? fsm_victim_beat[63:32] : fsm_victim_beat[31:0]);
+        sdram_rd_addr = byp_q ? bp_rd_addr : refill_byte_addr[MEM_SIZE-1:2];
 
         unique case (state_q)
 
@@ -1698,20 +1717,11 @@ module cache_cntrl #(
             end
 
             S_WB_READ: begin
-                // Pipelined copy of the victim line into line_buf_q: step k
-                // (burst_cnt_q, 0 .. BEATS) reads beat k out of the victim
-                // way (fsm_way_req, k < BEATS) and captures beat k-1, which
-                // the macro registered at the previous edge (k > 0).
-                // Constant-index form (one 2:1 per beat), not a variable
-                // part-select write: see the way-request blocks.
-                for (int b = 0; b < BEATS; b++) begin
-                    if (burst_cnt_q == 4'(b + 1)) line_buf_d[b*MACRO_W+:MACRO_W] = fsm_victim_beat;
-                end
-                burst_cnt_d = burst_cnt_q + 1'b1;
-                if (burst_cnt_q == 4'(BEATS)) begin
-                    burst_cnt_d = '0;
-                    state_d     = S_WB_ISSUE;
-                end
+                // Read beat 0 of the victim line out of the victim way
+                // (fsm_way_req); it sits on the macro's output from the
+                // next cycle on.
+                burst_cnt_d = '0;
+                state_d     = S_WB_ISSUE;
             end
 
             S_WB_ISSUE: begin
@@ -1724,10 +1734,14 @@ module cache_cntrl #(
             end
 
             S_WB_STREAM: begin
-                // Words 1 .. BURST_LEN-1, one per wr_next. Once the last
-                // is taken the line buffer is free for the refill; the
-                // refill request then waits for the controller to finish
-                // the write and its precharge recovery (rd_ack).
+                // Words 1 .. BURST_LEN-1, one per wr_next. The cycle that
+                // hands over the HIGH word of beat k also reads beat k+1
+                // (fsm_way_req): the controller latches the old output at
+                // the same edge the macro loads the new one. Any pacing of
+                // wr_next works, since the output holds until the next
+                // read. Once the last word is taken the victim way may be
+                // overwritten; the refill request then waits for the
+                // controller to finish the write and its precharge (rd_ack).
                 if (sdram_wr_next) begin
                     burst_cnt_d = burst_cnt_q + 1'b1;
                     if (burst_last) begin
@@ -1750,8 +1764,12 @@ module cache_cntrl #(
                 // last beat, so a lookup can never see the new tag over a
                 // half-written line. Lookups are gated throughout.
                 if (sdram_rd_ready) begin
-                    for (int wd = 0; wd < BURST_LEN; wd++) begin
-                        if (burst_cnt_q == 4'(wd)) line_buf_d[wd*32+:32] = sdram_rd_data;
+                    // Even word: hold it for its beat. The requested
+                    // doubleword's words are kept for the response.
+                    if (!burst_cnt_q[0]) lo_d = sdram_rd_data;
+                    if (burst_cnt_q[BEAT_W:1] == miss_addr_q[NBIT_OFFSET-1:3]) begin
+                        if (burst_cnt_q[0]) rsp_d[63:32] = sdram_rd_data;
+                        else rsp_d[31:0] = sdram_rd_data;
                     end
                     burst_cnt_d = burst_cnt_q + 1'b1;
                     if (burst_last) state_d = S_UNSTALL;
@@ -1784,8 +1802,8 @@ module cache_cntrl #(
                 // The doubleword is the first two words of the burst; the
                 // rest are drained and dropped.
                 if (sdram_rd_ready) begin
-                    if (burst_cnt_q == 4'd0) line_buf_d[31:0] = sdram_rd_data;
-                    if (burst_cnt_q == 4'd1) line_buf_d[63:32] = sdram_rd_data;
+                    if (burst_cnt_q == 4'd0) rsp_d[31:0] = sdram_rd_data;
+                    if (burst_cnt_q == 4'd1) rsp_d[63:32] = sdram_rd_data;
                     burst_cnt_d = burst_cnt_q + 1'b1;
                     if (burst_last) begin
                         burst_cnt_d = '0;
@@ -1889,16 +1907,16 @@ module cache_cntrl #(
 
     // Victim beat as read back in S_WB_READ (the victim way's rdata_q, one
     // cycle after the read).
-    assign fsm_victim_beat = (req_sel_q == 1'b0) ? imem_rsp_d[fsm_victim_way].rdata :
-        dmem_rsp_d[fsm_victim_way].rdata;
+    // Only D lines are ever dirty, so only the D ways are ever written back.
+    assign fsm_victim_beat = dmem_rsp_d[fsm_victim_way].rdata;
 
     // The missed request is a store: write-allocate — the line is committed
     // with the store already merged, so it lands dirty.
-    assign miss_is_store = miss_req.we;
+    assign miss_is_store   = miss_req.we;
 
     // Refill commit. In S_REFILL_WAIT, the rd_ready pulse carrying word
     // 2k+1 completes beat k = burst_cnt_q[2:1]: its low word is already in
-    // line_buf_q, its high word is on sdram_rd_data. The store of a store
+    // lo_q, its high word is on sdram_rd_data. The store of a store
     // miss is merged into its doubleword's beat: a fixed-position byte
     // merge, no line-wide variable indexing.
     wire [BEAT_W-1:0] refill_beat = burst_cnt_q[BEAT_W:1];
@@ -1906,7 +1924,7 @@ module cache_cntrl #(
     wire refill_last = refill_beat_go && burst_last;
 
     always_comb begin
-        commit_beat = {sdram_rd_data, line_buf_q[{refill_beat, 1'b0}*32+:32]};
+        commit_beat = {sdram_rd_data, lo_q};
         if (miss_is_store && (refill_beat == miss_addr_q[NBIT_OFFSET-1:3])) begin
             for (int b = 0; b < MACRO_W / 8; b++) begin
                 if (miss_req.wstrb[b]) begin
@@ -1929,20 +1947,23 @@ module cache_cntrl #(
         fsm_dtag_write  = 1'b0;
 
         case (state_q)
-            S_WB_READ: begin
-                // Read beat burst_cnt_q of the victim line out of the victim
-                // way's data macro (steps 0 .. BEATS-1; the last step only
-                // captures). Line base = {victim_tag, set, offset 0}; the
-                // macro decodes only the set bits.
-                if (req_sel_q == 1'b0) fsm_imem_access = 1'b1;
-                else fsm_dmem_access = 1'b1;
-                fsm_way_req.valid = (burst_cnt_q < 4'(BEATS));
+            S_WB_READ, S_WB_ISSUE, S_WB_STREAM: begin
+                // Writeback reads of the victim (always a D way): beat 0 in
+                // S_WB_READ, beat k+1 in the S_WB_STREAM cycle that hands
+                // the high word of beat k to the controller (wr_next with
+                // burst_cnt_q odd, burst_cnt_q = 2k+1). Line base =
+                // {victim_tag, set, offset 0}; the macro decodes only the
+                // set and beat bits. S_WB_ISSUE drives the port idle, so
+                // beat 0 stays on the output until it has been handed over.
+                fsm_dmem_access = 1'b1;
+                fsm_way_req.valid = (state_q == S_WB_READ) ||
+                    ((state_q == S_WB_STREAM) && sdram_wr_next && burst_cnt_q[0] && !burst_last);
                 fsm_way_req.we = 1'b0;
                 fsm_way_req.addr = {
                     {(yarv32_cache_pkg::MEM_WIDTH - MEM_SIZE) {1'b0}},
                     wb_tag,
                     miss_addr_q[NBIT_OFFSET+:NBIT_SET_IDX],
-                    burst_cnt_q[BEAT_W-1:0],
+                    (state_q == S_WB_READ) ? BEAT_W'(0) : BEAT_W'(burst_cnt_q[BEAT_W:1] + 1'b1),
                     3'b000
                 };
                 fsm_way_req.rready = 1'b1;
@@ -1988,7 +2009,7 @@ module cache_cntrl #(
                 fsm_tag_req.wdata = {
                     {(TAG_DATA_W - TAG_FIELD_W - 2) {1'b0}},
                     miss_addr_q[MEM_SIZE-1-:TAG_FIELD_W],
-                    miss_is_store,
+                    miss_is_store && req_sel_q,  // the I cache is never dirty
                     1'b1
                 };
                 fsm_tag_req.wstrb = {(TAG_DATA_W / 8) {1'b1}};
@@ -2021,13 +2042,12 @@ module cache_cntrl #(
     assign fsm_unstall_slot = miss_slot_q;
     assign fsm_unstall[0] = (state_q == S_UNSTALL) && (req_sel_q == 1'b0);
     assign fsm_unstall[1] = (state_q == S_UNSTALL) && (req_sel_q == 1'b1);
-    assign fsm_rsp_push[0] = fsm_unstall[0] && !skid_q[0][miss_slot_q].we;
-    assign fsm_rsp_push[1] = fsm_unstall[1] && !skid_q[1][miss_slot_q].we;
+    assign fsm_rsp_push[0] = fsm_unstall[0] && !miss_req.we;
+    assign fsm_rsp_push[1] = fsm_unstall[1] && !miss_req.we;
     // A refill answers out of the line it just assembled; a bypass answers
     // with the two words it fetched, which sit at the bottom of the same
     // buffer.
-    assign fsm_rsp_data = byp_q ? line_buf_q[yarv32_cache_pkg::MEM_WIDTH-1:0] :
-        line_buf_q[miss_addr_q[NBIT_OFFSET-1:3]*64+:64];
+    assign fsm_rsp_data = rsp_q;
 
     // -------------------------------------------------------------
     // D-cache store hit (posted). The data-macro write into the hit way and

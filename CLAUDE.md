@@ -70,6 +70,15 @@ not installed on this machine.
   before yosys specializes them (out-of-bounds range-select warnings on
   `mem_req_i`), and turns an `always_comb` loop variable into a block reg
   (a latch warning on `sv2v_autoblock_*.b`).
+- `make cells` (`scripts/yosys_cells.sh [REF]`) — cell count of the cache
+  AS THE SoC INSTANTIATES IT: a generated wrapper with every functional
+  port live (both CPU ports, fence.i, SDRAM pins) and the `dbg_*` outputs
+  open, so nothing is tied off or pruned that the SoC keeps. Prints the
+  default `synth_gowin` mapping, a `-nowidelut` mapping, and `fpga_top`.
+  **Judge changes by the `-nowidelut` row.** The default row's wide-LUT
+  packing is unstable on this design (deleting a 64-bit merger moved it
+  +2.7k), and `fpga_top` undercounts the cache by ~40% because the BIST
+  drives a few fixed addresses and ties fence.i to 0.
 - `make fpga` (`fpga-synth` + `fpga-pnr`) — Gowin synthesis and place &
   route through the `impl/*.tcl` wrappers, headless. `gw_sh` is not
   installed on this machine: pass `GW_SH=<path to gw_sh>` or run the
@@ -152,8 +161,10 @@ toolchain + `sim/sw` + `sim/cosim` trees, not yet present. Requires
   sim_top's 100 MHz, where tRCD is 2 clocks): S_ARBITRATE requests the
   burst, ACT, READ, CL 3, eight words, each 64-bit beat committed into the
   victim way as its second word lands (tag with the last), S_UNSTALL. A
-  refresh due at the request adds up to ~10. A dirty miss first copies the
-  victim line (5 cycles, pipelined) and streams it out as one line write.
+  refresh due at the request adds up to ~10. A dirty miss first reads the
+  victim's beat 0 (1 cycle) and streams the line out as one line write
+  straight off the victim way's registered output, reading beat k+1 in the
+  cycle the high word of beat k is handed over (no line buffer since M4b).
   Lookups on the serviced cache are gated from the writeback copy to the
   last refill beat (the victim way is overwritten while its tag still names
   the old line). The

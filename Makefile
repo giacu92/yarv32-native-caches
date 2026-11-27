@@ -32,7 +32,7 @@ GTKWAVE       ?= gtkwave
 # VCD written by the sim.
 SIM_VCD       := sim/sim_top.vcd
 
-.PHONY: format format-check format-diff sim bist lint-fpga lint-yosys gatesim wave help clean \
+.PHONY: format format-check format-diff sim bist lint-fpga lint-yosys cells gatesim wave help clean \
         run sw sw-run cosim fpga-synth fpga-pnr fpga
 
 help:
@@ -44,6 +44,7 @@ help:
 	@echo "  bist          build + run the FPGA board-top self test sim"
 	@echo "  lint-fpga     elaborate + lint fpga_top (no Gowin tools needed)"
 	@echo "  lint-yosys    sv2v+yosys: undriven nets + BSRAM budget check"
+	@echo "  cells         sv2v+yosys: cache cell count as the SoC instantiates it"
 	@echo "  gatesim       gate-level sim of the synthesized netlist (4-state)"
 	@echo "  fpga          Gowin synthesis + place & route (needs gw_sh)"
 	@echo "  wave          build + run the sim, then open the VCD in gtkwave"
@@ -101,6 +102,13 @@ lint-fpga:
 # — see the header of the script for what this does and does not predict.
 lint-yosys:
 	./scripts/yosys_check.sh
+
+# Cell count of the cache as the Linux SoC instantiates it (all functional
+# ports live, debug outputs open), plus the board top for comparison. Read
+# the -nowidelut row to judge a change: see the header of the script.
+# REF=<git ref> measures a commit instead of the working tree.
+cells:
+	./scripts/yosys_cells.sh $(REF)
 
 # Gate-level simulation of the synthesized netlist (yosys + Icarus). Runs
 # the same BIST testbench the RTL sim runs, in 4-state, so a construct that

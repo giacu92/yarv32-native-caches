@@ -618,3 +618,61 @@ yosys flat `fpga_top` (req tied to 0 there, so a lower bound): logic cells
 Open: the parent SoC (`sim/soc/sim_soc.sv`) must connect the two ports
 (Verilator treats a missing pin as an error); the flush is a full 128-set
 scan even when nothing is dirty (a dirty-line counter could skip it).
+
+## Phase 13 — Resource reduction, second pass (yarv-uc plan M4b) — 2026-11-27
+
+### Measurement, reconciled
+
+The M4 table's "7 769 flat logic cells" (14747b9) and lint-yosys's
+2 996 (f6c8fe5) count the same thing: yosys `synth_gowin`, flattened,
+LUT1-4 + MUX2_LUT5-8 + ALU, top **`fpga_top`**. The drop between them is
+real (M4b steps A-C). But `fpga_top` is not the cache as the SoC sees it:
+`cache_bist` drives a few fixed addresses (address bits, bootrom/CSR/bypass
+decode pruned) and fence.i is tied to 0. New `make cells`
+(`scripts/yosys_cells.sh`) measures a SoC-shaped wrapper (every functional
+port live, dbg outputs open, CLK_FREQ_MHZ 50), with and without wide LUTs:
+
+| ref | cache_soc default | cache_soc -nowidelut | FF | BSRAM | fpga_top default |
+|---|---|---|---|---|---|
+| 14747b9 (M4) | 12 670 | 7 325 | 1 646 | 12 | 7 769 |
+| f6c8fe5 (M4b A-C) | 5 042 | 3 170 | 906 | 12 | 2 983 |
+| 2d8265b (M6+M7) | 5 789 | 3 221 | 949 | 12 | 3 090 |
+| **this commit** | **3 029** | **2 115** | **777** | **12** | 2 103 |
+
+The default mapping is NOT stable: the same RTL edit can move it by
+thousands (a 64-bit byte merger deleted: 3 029 -> 5 755; the same store
+data fed through an equal mux: +1.3k), while -nowidelut moves by the
+expected amount (-6). Use -nowidelut to judge a change. SDRAM controller
+~530 of the total (non-flat run).
+
+### Cuts (stable -nowidelut figures)
+
+| cut | cells |
+|---|---|
+| baseline 2d8265b | 3 221 |
+| no line buffer: refill commits beats as they land (since M6), writeback streams straight off the victim way's output; I cache never dirty (its writeback path folds away); unstall push reads `miss_req.we`, not `skid_q[c][miss_slot_q]` | 2 370 (-851) |
+| `cache_req` as an explicit 2:1 (the run-time `skid_q[c][sel]` index was a shifter over the whole skid array) | 2 345 (-25) |
+| one address + one wdata per cache for its data macros, only valid/we per way | 2 115 (-230) |
+
+FF 949 -> 777 (line buffer 256 -> rsp_q 64 + lo_q 32). Clean miss
+unchanged (bist 15/15/20). A dirty miss and a fence.i writeback lose the
+5-cycle victim copy.
+
+Tried and dropped: one store byte-merger shared by the D store hit and the
+store-miss refill (and reading the miss's store data from the D slot
+directly instead of through `miss_req`). Both are smaller in RTL and
+neutral in -nowidelut, and both blew the default mapping up by 1.3-2k;
+not worth the risk of a GowinSynthesis that behaves the same way.
+
+### What is left (2 115)
+- SDRAM controller ~530 (FSM + refresh/init counters + 32-bit I/O regs).
+- Response queues 192 FF (I: 2 x 64, D: 64) with their push muxes. Needed:
+  the native protocol holds rvalid until rready, and the I port has two
+  reads outstanding.
+- Skid payloads 147 FF (D: addr + 64-bit store data + strobes; I: 2 x
+  addr). The D store data must be held from accept to the hit/miss answer.
+- Per-slot victim capture (44 FF of tags + way/valid/dirty): two I misses
+  may wait at once, each with its own victim.
+- Uncached paths (bootrom arbitration, CSR, bypass) and the fence.i scan.
+Further cuts would change the protocol (drop the queue, I-port depth 1) or
+cost a cycle per miss (re-read the victim tag at FSM pickup).
