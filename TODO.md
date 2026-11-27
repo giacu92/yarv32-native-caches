@@ -562,3 +562,36 @@ duplicated for I and D.
   dead `dcache_line`).
 - [ ] Update CLAUDE.md to match reality (geometry, protocol status, this
   plan superseding the inline one).
+## Phase 11 — SDRAM burst refill (yarv-uc plan M6) — 2026-11-27
+
+**Where the 78 cycles went** (clean miss, before): 8 single-word reads at
+9 cycles each = 72 (per word: accept handshake 1, ACTIVATE 1, two NOPs the
+controller's fixed tRCD wait did not need at 50 MHz, READ 1, CL wait 2,
+capture 1, busy/rd_ready turnaround 1 — one data cycle in nine), plus 6 in
+the cache FSM (S_ARBITRATE 1, 4-beat commit pass 4, S_UNSTALL 1). No clock
+crossing: the controller runs on clk_i.
+
+**Fix:** controller branch `m6-burst` (BL=8 burst reads, streamed line
+writes, rd_ack/wr_ack/wr_next handshake, ns-derived timing counters) and in
+`cache_cntrl` a one-burst refill whose beats are committed as they arrive.
+
+| | before | after |
+|---|---|---|
+| bist (50 MHz) min / avg / max | 78 / 82 / 90 | **15 / 15 / 20** |
+| sim_top (100 MHz) min / avg / max | 78 / 78 / 78 | 16 / 16 / 25 |
+| yosys flat `fpga_top` logic cells (LUT+MUX2+ALU) | 2 996 | 2 929 |
+| yosys flat `fpga_top` FF | 828 | 845 |
+| BSRAM | 12 | 12 |
+
+Remaining 15 at 50 MHz, all SDRAM-bound except two: S_ARBITRATE (1, the
+request), ACT (1), READ (1, tRCD = 1 clock), CL (3, the third being the
+controller's input register), 8 words (8), S_UNSTALL (1). Max 20 is a
+refresh falling due at the request. Further cuts would need critical-word-
+first delivery (unstall at the requested doubleword instead of the line
+end), CL=2 (legal at 50 MHz on most parts, unverified on the GW2AR die),
+or requesting the burst from S_IDLE.
+
+The SDRAM model now enforces tRAS, tRC, auto-precharge (tRP after it) and
+tREFI in addition to tRCD/tRP/tRFC, models BL from the mode register, and
+flags any command during a burst; sim_top idles 40 us at the end so tREFI
+is actually exercised. Each check was mutation-tested.

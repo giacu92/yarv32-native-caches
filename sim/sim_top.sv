@@ -39,6 +39,7 @@ import yarv32_cache_pkg::*;
  *      value via the writeback round-trip. V4: a store MISS (tag 0x444,
  *      same set) is write-allocated — only the low 4 bytes of doubleword 0
  *      are strobed, so the merged line must keep SDRAM's high 4 bytes.
+ *   W: idle tail (40 us) so the SDRAM model checks the refresh interval.
  */
 
 module sim_top;
@@ -1154,8 +1155,17 @@ module sim_top;
         o_check("O3 miss + same-line follower + other-line hit", ADDR_O_HIT + 23'd24, ADDR_O_M3,
                 ADDR_O_M3 + 23'd8, ADDR_O_HIT + 23'd16, 4);
 
+        // ---- Phase W: idle tail. The phases above run for only a few
+        // microseconds after the 200 us power-up hold, about one refresh
+        // period, so the model's refresh-interval check (tREFI, 15.6 us)
+        // would never see two refreshes. Sitting idle for 40 us lets it
+        // check the controller's refresh cadence (verified non-vacuous: a
+        // controller refreshing every 24 us fails here).
+        repeat (4000) @(posedge clk);
+
         // The SDRAM model counts protocol violations (power-up window, MRS
-        // before access, tRP / tRFC / tRCD). They are failures: a run that
+        // before access, tRCD / tRAS / tRP / tRC / tRFC / tREFI, commands
+        // during a burst). They are failures: a run that
         // passes its data checks while abusing the device proves nothing
         // about the device.
         if (u_sdram.protocol_errors != 0) begin

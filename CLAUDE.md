@@ -128,10 +128,25 @@ toolchain + `sim/sw` + `sim/cosim` trees, not yet present. Requires
   branch `gw2ar-32bit` (adapts upstream's hardcoded 16-bit data to the
   GW2AR-18 embedded SDRAM: `DATA_WIDTH` parameter, `dqm[3:0]` port,
   zero-width-replication fixes, Verilator WIDTH-clean compares). Instantiated
-  inside `cache_cntrl`; geometry Row=11, Col=8, Bank=2, CL=3, BL=1, 32-bit
-  data = 8 MiB. Host interface: one 32-bit word per transaction,
-  `{bank,row,col}` word address = `byte[22:2]`, enable-held-until-busy
-  accept, `rd_ready` pulse per read word, busy fall ends a write. The
+  inside `cache_cntrl`; geometry Row=11, Col=8, Bank=2, CL=3, 32-bit
+  data = 8 MiB. The cache pins it to the branch `m6-burst` (M6,
+  2026-11-27): mode register BL=8 (one line), sequential, single-location
+  writes. Host interface: `{bank,row,col}` word address = `byte[22:2]`; a
+  READ is one 8-word burst (one ACTIVATE, auto-precharge), one `rd_ready`
+  pulse per word; a WRITE is one word, or with `wr_burst` 8 words streamed
+  to consecutive columns of the open row; a request is taken on the cycle
+  `rd_ack`/`wr_ack` is high (enable held until then), words 1-7 of a
+  streamed write on `wr_next`. tRCD/tRAS/tRP/tWR are derived from
+  `CLK_FREQUENCY` and enforced by counters.
+- **Miss latency (M6):** a clean miss is 15 core cycles at 50 MHz (16 at
+  sim_top's 100 MHz, where tRCD is 2 clocks): S_ARBITRATE requests the
+  burst, ACT, READ, CL 3, eight words, each 64-bit beat committed into the
+  victim way as its second word lands (tag with the last), S_UNSTALL. A
+  refresh due at the request adds up to ~10. A dirty miss first copies the
+  victim line (5 cycles, pipelined) and streams it out as one line write.
+  Lookups on the serviced cache are gated from the writeback copy to the
+  last refill beat (the victim way is overwritten while its tag still names
+  the old line). The
   branch lives on the fork `github.com/giacu92/sdram-controller`, which is
   what `.gitmodules` points at, so `git submodule update --init` in a fresh
   clone fetches it. The fork still has no LICENSE file (upstream claims BSD
