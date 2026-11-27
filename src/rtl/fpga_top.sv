@@ -246,6 +246,8 @@ module fpga_top #(
         .icache_rsp_o (icache_rsp),
         .dcache_req_i (dcache_req),
         .dcache_rsp_o (dcache_rsp),
+        .fencei_req_i (1'b0),             // the BIST runs no fence.i
+        .fencei_ack_o (),
         .sdram_clk_o  (O_sdram_clk),
         .sdram_cke_o  (O_sdram_cke),
         .sdram_cs_n_o (O_sdram_cs_n),

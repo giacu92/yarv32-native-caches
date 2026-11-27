@@ -138,6 +138,16 @@ toolchain + `sim/sw` + `sim/cosim` trees, not yet present. Requires
   `rd_ack`/`wr_ack` is high (enable held until then), words 1-7 of a
   streamed write on `wr_next`. tRCD/tRAS/tRP/tWR are derived from
   `CLK_FREQUENCY` and enforced by counters.
+- **fence.i (M7):** `cache_cntrl` ports `fencei_req_i` (level, held
+  until the ack, re-armed only after it has been low a cycle) and
+  `fencei_ack_o` (one-cycle pulse from a flop). While req is high both
+  ports' `wready` are low; the flush starts when no skid slot is occupied
+  (misses / posted stores drain first), then per set invalidates both I
+  ways and writes back any dirty D way (lines stay valid, become clean):
+  2 cycles per set (256) + ~20 per dirty line. Responses already queued
+  for pre-fence I reads are still delivered (the requester drops them).
+  `fpga_top` ties req to 0. sim_top Phase FI covers it; removing the I
+  invalidate, the writeback or the drain each fails it.
 - **Miss latency (M6):** a clean miss is 15 core cycles at 50 MHz (16 at
   sim_top's 100 MHz, where tRCD is 2 clocks): S_ARBITRATE requests the
   burst, ACT, READ, CL 3, eight words, each 64-bit beat committed into the

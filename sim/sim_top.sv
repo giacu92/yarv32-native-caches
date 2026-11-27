@@ -39,6 +39,9 @@ import yarv32_cache_pkg::*;
  *      value via the writeback round-trip. V4: a store MISS (tag 0x444,
  *      same set) is write-allocated — only the low 4 bytes of doubleword 0
  *      are strobed, so the merged line must keep SDRAM's high 4 bytes.
+ *   FI: fence.i (M7): code stored through D into a line I has cached is
+ *      seen by I only after fencei_req/ack; dirty lines written back,
+ *      D lines kept valid and clean, a miss in flight drained first.
  *   W: idle tail (40 us) so the SDRAM model checks the refresh interval.
  */
 
@@ -54,6 +57,8 @@ module sim_top;
     mem_rsp_t        icache_rsp;
     mem_req_t        dcache_req;
     mem_rsp_t        dcache_rsp;
+    logic            fencei_req;
+    wire             fencei_ack;
 
     wire             sdram_clk_o;
     wire             sdram_cke_o;
@@ -76,6 +81,8 @@ module sim_top;
         .icache_rsp_o (icache_rsp),
         .dcache_req_i (dcache_req),
         .dcache_rsp_o (dcache_rsp),
+        .fencei_req_i (fencei_req),
+        .fencei_ack_o (fencei_ack),
         .sdram_clk_o  (sdram_clk_o),
         .sdram_cke_o  (sdram_cke_o),
         .sdram_cs_n_o (sdram_cs_n_o),
@@ -433,6 +440,54 @@ module sim_top;
         end
     endtask
 
+    // -----------------------------------------------------------------
+    // fence.i (Phase FI). Raise the level request, hold it until the
+    // one-cycle ack, drop it the next cycle (what the CPU's EX_FENCEI
+    // does). Reports the ack width, whether both ports held wready low
+    // while the request was pending, and the cycles it took.
+    // -----------------------------------------------------------------
+    task automatic fence_i(output logic ok, output int cycles, output bit ports_held);
+        int guard;
+        fencei_req = 1'b1;
+        ports_held = 1'b1;
+        guard      = 0;
+        @(posedge clk);
+        while (!fencei_ack && guard < 20000) begin
+            if (icache_rsp.wready || dcache_rsp.wready) ports_held = 1'b0;
+            @(posedge clk);
+            guard = guard + 1;
+        end
+        ok     = fencei_ack;
+        cycles = guard;
+        // Still high in the ack cycle, as the CPU leaves it: the ack must
+        // be a single pulse and must not start a second flush.
+        @(posedge clk);
+        if (fencei_ack) ok = 1'b0;
+        fencei_req = 1'b0;
+        @(posedge clk);
+        if (fencei_ack || (u_dut.state_q != 0)) ok = 1'b0;
+    endtask
+
+    task automatic fi_expect(input string tag, input logic [63:0] got, input logic [63:0] exp,
+                             input logic ok);
+        if (!ok || got !== exp) begin
+            error_count = error_count + 1;
+            $display("FAIL  %s (ok=%0d expected %h got %h)", tag, ok, exp, got);
+        end else begin
+            $display("PASS  %s (%h)", tag, got);
+        end
+    endtask
+
+    // Phase-FI addresses: sets no other phase touches.
+    localparam logic [22:0] ADDR_FI_CODE = 23'h06ADC0;  // set 110: I-cached, then rewritten via D
+    localparam logic [22:0] ADDR_FI_DIRTY = 23'h07BDE0;  // set 111: dirty D line, D only
+    localparam logic [22:0] ADDR_FI_MISS = 23'h08CE00;  // set 112: I miss in flight at the fence
+    localparam logic [22:0] ADDR_FI_DW0 = ADDR_FI_DIRTY + 23'd16;  // its SDRAM words
+    localparam logic [22:0] ADDR_FI_DW1 = ADDR_FI_DIRTY + 23'd20;
+    localparam logic [63:0] FI_NEW0 = 64'h0000_0013_0010_0093;  // "new code" doublewords
+    localparam logic [63:0] FI_NEW1 = 64'h0080_0067_00A5_0513;
+    localparam logic [63:0] FI_NEW2 = 64'hD1D7_D1D7_5EED_F00D;
+
     // Phase-O addresses: lines in sets no other phase touches.
     localparam logic [22:0] ADDR_O_HIT = 23'h1A0CA0;  // set 101, primed into the cache
     localparam logic [22:0] ADDR_O_M1 = 23'h2B0C80;  // set 100, misses (O1)
@@ -447,6 +502,7 @@ module sim_top;
         rstn        = 1'b0;
         icache_req  = '0;
         dcache_req  = '0;
+        fencei_req  = 1'b0;
 
         repeat (2) @(posedge clk);
         rstn = 1'b1;
@@ -1154,6 +1210,85 @@ module sim_top;
         o_mon = 1'b0;
         o_check("O3 miss + same-line follower + other-line hit", ADDR_O_HIT + 23'd24, ADDR_O_M3,
                 ADDR_O_M3 + 23'd8, ADDR_O_HIT + 23'd16, 4);
+
+        // ---- Phase FI: fence.i (M7). Code is written through the D port
+        // into a line the I port has already cached; without the flush the
+        // I port keeps returning the old words (FI2 shows it), with it the
+        // re-fetch sees the new ones (FI4). A second dirty D line in a set
+        // the I port never touched must be written back too (FI5), the D
+        // lines must stay valid and become clean (FI6), and a fence raised
+        // while an I miss is in flight must wait for it (FI7).
+        begin
+            logic ok_f;
+            int fcyc;
+            bit held;
+            logic [15:0] fmiss;
+            // FI0: the I port caches the line (miss, then a hit).
+            i_load(a64({1'b0, ADDR_FI_CODE}), rd_i, ok_i);
+            fi_expect("FI0a: I port caches the code line (refill)", rd_i, sdram_dw(ADDR_FI_CODE),
+                      ok_i);
+            i_load(a64({1'b0, ADDR_FI_CODE + 23'd8}), rd_i, ok_i);
+            fi_expect("FI0b: second doubleword of it (hit)", rd_i, sdram_dw(ADDR_FI_CODE + 23'd8),
+                      ok_i);
+            // FI1: new code written through the D port (store miss ->
+            // write-allocate, then a store hit), plus an unrelated dirty line.
+            d_access(a64({1'b0, ADDR_FI_CODE}), 1'b1, FI_NEW0, 8'hFF, rd_d, ok_d);
+            d_access(a64({1'b0, ADDR_FI_CODE + 23'd8}), 1'b1, FI_NEW1, 8'hFF, rd_d, ok_d);
+            d_access(a64({1'b0, ADDR_FI_DIRTY + 23'd16}), 1'b1, FI_NEW2, 8'hFF, rd_d, ok_d);
+            // FI2: before the fence the I port still hits the stale line.
+            i_load(a64({1'b0, ADDR_FI_CODE}), rd_i, ok_i);
+            fi_expect("FI2: before fence.i the I port returns the stale words", rd_i, sdram_dw(
+                      ADDR_FI_CODE), ok_i);
+            // FI3: the fence itself.
+            fence_i(ok_f, fcyc, held);
+            if (!ok_f || !held) begin
+                error_count = error_count + 1;
+                $display("FAIL  FI3: fence.i handshake (acked=%0d ports held=%0d, %0d cycles)",
+                         ok_f, held, fcyc);
+            end else begin
+                $display("PASS  FI3: fence.i acked with a 1-cycle pulse after %0d cycles, %s",
+                         fcyc, "ports held throughout");
+            end
+            // FI4: the re-fetch sees the new code.
+            i_load(a64({1'b0, ADDR_FI_CODE}), rd_i, ok_i);
+            fi_expect("FI4a: after fence.i the I port sees the new word 0", rd_i, FI_NEW0, ok_i);
+            i_load(a64({1'b0, ADDR_FI_CODE + 23'd8}), rd_i, ok_i);
+            fi_expect("FI4b: after fence.i the I port sees the new word 1", rd_i, FI_NEW1, ok_i);
+            // FI5: the other dirty line reached the device.
+            fi_expect("FI5: unrelated dirty D line written back to SDRAM", {
+                      u_sdram.mem[ADDR_FI_DW1[22:2]], u_sdram.mem[ADDR_FI_DW0[22:2]]}, FI_NEW2,
+                      1'b1);
+            // FI6: the D lines are still there, and clean: a fence with
+            // nothing dirty is just the 2-cycles-per-set scan.
+            fmiss = u_dut.clean_cnt_q;
+            d_access(a64({1'b0, ADDR_FI_DIRTY + 23'd16}), 1'b0, '0, 8'h00, rd_d, ok_d);
+            fi_expect("FI6a: D line still valid after the fence (load hit)", rd_d, FI_NEW2,
+                      ok_d && (u_dut.clean_cnt_q == fmiss));
+            fence_i(ok_f, fcyc, held);
+            if (!ok_f || !held || fcyc > 2 * 128 + 4) begin
+                error_count = error_count + 1;
+                $display("FAIL  FI6b: second fence.i (acked=%0d held=%0d, %0d cycles: %s)", ok_f,
+                         held, fcyc, "dirty lines left behind?");
+            end else begin
+                $display("PASS  FI6b: second fence.i, nothing left dirty (%0d cycles)", fcyc);
+            end
+            // FI7: a fence raised while an I miss is in flight waits for it.
+            fork
+                i_load(a64({1'b0, ADDR_FI_MISS}), rd_i, ok_i);
+                begin
+                    repeat (2) @(posedge clk);
+                    fence_i(ok_f, fcyc, held);
+                end
+            join
+            fi_expect("FI7a: I miss in flight at the fence completes", rd_i, sdram_dw(ADDR_FI_MISS),
+                      ok_i);
+            if (!ok_f) begin
+                error_count = error_count + 1;
+                $display("FAIL  FI7b: fence.i with a miss in flight was not acked");
+            end else begin
+                $display("PASS  FI7b: fence.i with a miss in flight acked (%0d cycles)", fcyc);
+            end
+        end
 
         // ---- Phase W: idle tail. The phases above run for only a few
         // microseconds after the 200 us power-up hold, about one refresh

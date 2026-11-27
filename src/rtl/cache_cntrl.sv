@@ -65,6 +65,28 @@ module cache_cntrl #(
     input  mem_req_t dcache_req_i,
     output mem_rsp_t dcache_rsp_o,
 
+    // fence.i (M7). Makes every store the D port has accepted visible to
+    // the I port: on completion every dirty D-line has been written back
+    // to SDRAM (D-lines stay valid, now clean) and every I-cache line is
+    // invalid, so the next fetch of any address refills from SDRAM.
+    //   fencei_req_i : LEVEL. Raise it and hold it until fencei_ack_o is
+    //                  seen high; drop it after that. A request is only
+    //                  recognised again once req has been low for at least
+    //                  one cycle (so a req still high in the ack cycle, as
+    //                  a requester that drops it on the following cycle
+    //                  leaves it, does not start a second flush).
+    //   fencei_ack_o : one-cycle PULSE, from a flop.
+    // While req is high both ports' wready are held low; the flush starts
+    // only once every request already accepted has completed (no skid slot
+    // occupied, miss FSM idle), so misses and posted stores in flight are
+    // drained first, never interrupted. Responses already queued for I-port
+    // reads accepted BEFORE the request are still delivered in order (the
+    // native protocol requires it); they are pre-fence fetches and the
+    // requester discards them (the CPU's fence.i redirect kills them).
+    // Duration: 2 cycles per set (128 sets) plus ~20 per dirty line.
+    input  wire fencei_req_i,
+    output wire fencei_ack_o,
+
     // SDRAM Interface (external pins, driven by the internal sdram_controller)
     output wire        sdram_clk_o,    // SDRAM clock (TODO: PLL phase shift for the FPGA)
     output wire        sdram_cke_o,    // O_sdram_cke
@@ -410,6 +432,16 @@ module cache_cntrl #(
     way_req_t dstore_way_req;
     tag_req_t dstore_tag_req;
 
+    // fence.i flush state (M7), driven by the miss FSM section.
+    logic fi_q, fi_d;  // the FSM is running a flush (owns both caches)
+    logic [NBIT_SET_IDX-1:0] fi_set_q, fi_set_d;  // set being scanned
+    logic [NBIT_WAY-1:0] fi_way_q, fi_way_d;  // dirty D way being written back
+    logic [TAG_FIELD_W-1:0] fi_tag_q, fi_tag_d;  // ... and its tag
+    logic fi_wait_low_q;  // acked: ignore req until it has been seen low
+    logic fi_tag_scan;  // S_FI_TAG: I tags invalidated, D tags read
+    logic fi_tag_clean;  // S_FI_CLEAN: written-back D way's tag rewritten clean
+    tag_req_t fi_itag_req, fi_dtag_req;
+
     always_comb begin
         for (int c = 0; c < N_CACHE; c++) begin
             // A depth-1 port (the D-port) only ever uses slot 0 and queue
@@ -640,8 +672,11 @@ module cache_cntrl #(
     // is a valid representative.
     logic [N_CACHE-1:0] cache_rsp_pulse;
     logic [N_CACHE-1:0] cache_hit_pulse;
-    assign cache_rsp_pulse[0] = itag_rsp[0].rvalid;
-    assign cache_rsp_pulse[1] = dtag_rsp[0].rvalid;
+    // Qualified by an outstanding lookup (slot_rsp_q): the fence.i flush
+    // also reads the D tags, and its answers must not be taken for a CPU
+    // lookup's (a phantom store hit or round-robin step otherwise).
+    assign cache_rsp_pulse[0] = itag_rsp[0].rvalid && (|slot_rsp_q[0]);
+    assign cache_rsp_pulse[1] = dtag_rsp[0].rvalid && (|slot_rsp_q[1]);
     assign cache_hit_pulse[0] = cache_rsp_pulse[0] && icache_hit;
     assign cache_hit_pulse[1] = cache_rsp_pulse[1] && dcache_hit;
 
@@ -933,6 +968,18 @@ module cache_cntrl #(
                 dtag_req[i] = itag_req[i];
             end
         end
+
+        // fence.i flush tag accesses (S_FI_TAG / S_FI_CLEAN). Lookups on
+        // both caches are gated for the whole flush and no store hit can
+        // pulse (every port was drained before it started).
+        if (fi_tag_scan) begin
+            for (int w = 0; w < N_WAY; w++) begin
+                itag_req[w] = fi_itag_req;
+                dtag_req[w] = fi_dtag_req;
+            end
+        end
+        for (int w = 0; w < N_WAY; w++)
+        if (fi_tag_clean && (fi_way_q == NBIT_WAY'(w))) dtag_req[w] = fi_dtag_req;
 
         // Miss-FSM tag write (last refill beat): store the refilled line's tag
         // into the victim way. CPU lookups for this cache are gated off in
@@ -1307,7 +1354,15 @@ module cache_cntrl #(
         // a partial word cannot be masked at the pins.
         S_BP_RD_ISSUE,
         S_BP_RD_WAIT,
-        S_BP_WR_ISSUE
+        S_BP_WR_ISSUE,
+        // fence.i flush (M7): per set, invalidate both I ways and read both
+        // D tags (S_FI_TAG), then write back the first dirty D way through
+        // the writeback states and mark it clean (S_FI_CLEAN), re-scanning
+        // the set until no way is dirty (S_FI_CHK); ack after the last set.
+        S_FI_TAG,
+        S_FI_CHK,
+        S_FI_CLEAN,
+        S_FI_ACK
     } fsm_state_e;
 
     fsm_state_e state_q, state_d;
@@ -1409,6 +1464,10 @@ module cache_cntrl #(
             miss_addr_q <= '0;
             miss_slot_q <= '0;
             byp_q       <= 1'b0;
+            fi_q        <= 1'b0;
+            fi_set_q    <= '0;
+            fi_way_q    <= '0;
+            fi_tag_q    <= '0;
         end else begin
             state_q     <= state_d;
             req_sel_q   <= req_sel_d;
@@ -1417,8 +1476,26 @@ module cache_cntrl #(
             miss_addr_q <= miss_addr_d;
             miss_slot_q <= miss_slot_d;
             byp_q       <= byp_d;
+            fi_q        <= fi_d;
+            fi_set_q    <= fi_set_d;
+            fi_way_q    <= fi_way_d;
+            fi_tag_q    <= fi_tag_d;
         end
     end
+
+    always_ff @(posedge clk_i) begin
+        if (!rstn_i) fi_wait_low_q <= 1'b0;
+        else if (state_q == S_FI_ACK) fi_wait_low_q <= 1'b1;
+        else if (!fencei_req_i) fi_wait_low_q <= 1'b0;
+    end
+
+    // A fence.i is being requested (and not yet answered): hold both
+    // ports' accepts. The flush starts once nothing accepted is in flight.
+    wire fi_hold = (fencei_req_i && !fi_wait_low_q) || fi_q;
+    wire fi_drained = !(|skid_valid_q[0]) && !(|skid_valid_q[1]);
+    wire fi_start = fencei_req_i && !fi_wait_low_q && fi_drained;
+
+    assign fencei_ack_o = (state_q == S_FI_ACK);
 
     // -------------------------------------------------------------
     // Skid read selectors (M4, 2026-11-22). Every read of a skid slot
@@ -1507,12 +1584,12 @@ module cache_cntrl #(
     // refill reads the missing line itself. The controller's host address
     // is the 32-bit word index {bank, row, col} = byte_addr[22:2], so the
     // per-word index is the line base word + burst_cnt_q.
+    // The line written back: a miss's victim, or the dirty way a fence.i
+    // flush found (its set is in miss_addr_q either way).
+    wire [TAG_FIELD_W-1:0] wb_tag = fi_q ? fi_tag_q : victim_tag_q[req_sel_q][miss_slot_q];
+
     logic [22:0] wb_byte_addr, refill_byte_addr;
-    assign wb_byte_addr = {
-        victim_tag_q[req_sel_q][miss_slot_q],
-        miss_addr_q[NBIT_OFFSET+:NBIT_SET_IDX],
-        {NBIT_OFFSET{1'b0}}
-    };
+    assign wb_byte_addr     = {wb_tag, miss_addr_q[NBIT_OFFSET+:NBIT_SET_IDX], {NBIT_OFFSET{1'b0}}};
     assign refill_byte_addr = {miss_addr_q[MEM_SIZE-1:NBIT_OFFSET], {NBIT_OFFSET{1'b0}}};
 
     // Cache-bypass datapath. A CPU access is 64 bit and the SDRAM bus is
@@ -1556,6 +1633,10 @@ module cache_cntrl #(
         miss_addr_d    = miss_addr_q;
         miss_slot_d    = miss_slot_q;
         byp_d          = byp_q;
+        fi_d           = fi_q;
+        fi_set_d       = fi_set_q;
+        fi_way_d       = fi_way_q;
+        fi_tag_d       = fi_tag_q;
 
         sdram_rd_en    = 1'b0;
         sdram_wr_en    = 1'b0;
@@ -1584,6 +1665,15 @@ module cache_cntrl #(
                     // for the rest of the transfer.
                     byp_d       = (slot_tgt_q[miss_sel][slot_miss_sel[miss_sel]] == TGT_MEM);
                     state_d     = S_ARBITRATE;
+                end else if (fi_start) begin
+                    // fence.i: the ports are held and drained. The flush
+                    // works on the D cache's macros (req_sel 1) and writes
+                    // the I tags directly.
+                    fi_d      = 1'b1;
+                    fi_set_d  = '0;
+                    req_sel_d = 1'b1;
+                    byp_d     = 1'b0;
+                    state_d   = S_FI_TAG;
                 end
             end
 
@@ -1642,7 +1732,8 @@ module cache_cntrl #(
                     burst_cnt_d = burst_cnt_q + 1'b1;
                     if (burst_last) begin
                         burst_cnt_d = '0;
-                        state_d     = S_REFILL_ISSUE;
+                        // A flush only writes back; a miss refills next.
+                        state_d     = fi_q ? S_FI_CLEAN : S_REFILL_ISSUE;
                     end
                 end
             end
@@ -1714,8 +1805,81 @@ module cache_cntrl #(
                 end
             end
 
+            // ---- fence.i flush (fi_q) ----
+
+            S_FI_TAG: begin
+                // fi_*tag_req: I tags of fi_set_q invalidated (both ways),
+                // D tags of fi_set_q read (both ways). The set also goes
+                // into miss_addr_q, where the writeback path takes it from.
+                miss_addr_d = {
+                    {(yarv32_cache_pkg::MEM_WIDTH - NBIT_SET_IDX - NBIT_OFFSET) {1'b0}},
+                    fi_set_q,
+                    {NBIT_OFFSET{1'b0}}
+                };
+                state_d = S_FI_CHK;
+            end
+
+            S_FI_CHK: begin
+                // D tags of the set are on the macro outputs. Write back the
+                // lowest valid+dirty way; S_FI_CLEAN then clears its dirty
+                // bit and the set is scanned again. A set with no dirty way
+                // is done.
+                burst_cnt_d = '0;
+                state_d     = S_FI_ACK;
+                if (fi_set_q != NBIT_SET_IDX'(N_SETS - 1)) begin
+                    fi_set_d = fi_set_q + 1'b1;
+                    state_d  = S_FI_TAG;
+                end
+                for (int w = N_WAY - 1; w >= 0; w--) begin
+                    if (dtag_rsp[w].rdata[0] && dtag_rsp[w].rdata[1]) begin
+                        fi_way_d = NBIT_WAY'(w);
+                        fi_tag_d = dtag_rsp[w].rdata[2+:TAG_FIELD_W];
+                        fi_set_d = fi_set_q;
+                        state_d  = S_WB_READ;
+                    end
+                end
+            end
+
+            S_FI_CLEAN: begin
+                // fi_dtag_req: rewrite the written-back way's tag clean
+                // (still valid), then re-scan the same set.
+                state_d = S_FI_TAG;
+            end
+
+            S_FI_ACK: begin
+                // fencei_ack_o pulses (state_q == S_FI_ACK).
+                fi_d    = 1'b0;
+                state_d = S_IDLE;
+            end
+
             default: state_d = S_IDLE;
         endcase
+    end
+
+    // fence.i tag-macro requests (driven into itag_req / dtag_req by the
+    // tag request block): S_FI_TAG invalidates the scanned set in both I
+    // ways and reads it in both D ways; S_FI_CLEAN rewrites the
+    // written-back D way's tag with dirty = 0.
+    assign fi_tag_scan  = (state_q == S_FI_TAG);
+    assign fi_tag_clean = (state_q == S_FI_CLEAN);
+
+    always_comb begin
+        fi_itag_req = '0;
+        fi_itag_req.valid = 1'b1;
+        fi_itag_req.we = 1'b1;
+        fi_itag_req.addr = {
+            {(yarv32_cache_pkg::MEM_WIDTH - NBIT_SET_IDX - TAG_BYTES_W) {1'b0}},
+            fi_set_q,
+            {TAG_BYTES_W{1'b0}}
+        };
+        fi_itag_req.wdata = '0;  // valid = 0
+        fi_itag_req.wstrb = {(TAG_DATA_W / 8) {1'b1}};
+        fi_itag_req.rready = 1'b1;
+
+        fi_dtag_req = fi_itag_req;
+        fi_dtag_req.we = fi_tag_clean;
+        fi_dtag_req.wdata = {{(TAG_DATA_W - TAG_FIELD_W - 2) {1'b0}}, fi_tag_q, 2'b01};
+        if (!fi_tag_clean) fi_dtag_req.wstrb = '0;
     end
 
     // -------------------------------------------------------------
@@ -1756,7 +1920,7 @@ module cache_cntrl #(
     // (req_sel_q). Lookups on that cache are gated while these are active,
     // so the muxes in the macro request blocks never arbitrate two drivers.
     always_comb begin
-        fsm_victim_way  = victim_way_q[req_sel_q][miss_slot_q];
+        fsm_victim_way  = fi_q ? fi_way_q : victim_way_q[req_sel_q][miss_slot_q];
         fsm_way_req     = '0;
         fsm_tag_req     = '0;
         fsm_imem_access = 1'b0;
@@ -1776,7 +1940,7 @@ module cache_cntrl #(
                 fsm_way_req.we = 1'b0;
                 fsm_way_req.addr = {
                     {(yarv32_cache_pkg::MEM_WIDTH - MEM_SIZE) {1'b0}},
-                    victim_tag_q[req_sel_q][miss_slot_q],
+                    wb_tag,
                     miss_addr_q[NBIT_OFFSET+:NBIT_SET_IDX],
                     burst_cnt_q[BEAT_W-1:0],
                     3'b000
@@ -1848,8 +2012,9 @@ module cache_cntrl #(
     logic fsm_macro_state;
     assign fsm_macro_state = (state_q == S_WB_READ) || (state_q == S_WB_ISSUE) ||
         (state_q == S_WB_STREAM) || (state_q == S_REFILL_ISSUE) || (state_q == S_REFILL_WAIT);
-    assign fsm_lookup_gate[0] = fsm_macro_state && (req_sel_q == 1'b0);
-    assign fsm_lookup_gate[1] = fsm_macro_state && (req_sel_q == 1'b1);
+    // A fence.i flush owns both caches' macros for its whole duration.
+    assign fsm_lookup_gate[0] = (fsm_macro_state && (req_sel_q == 1'b0)) || fi_q;
+    assign fsm_lookup_gate[1] = (fsm_macro_state && (req_sel_q == 1'b1)) || fi_q;
 
     // Unstall (S_UNSTALL cycle): free the missed slot; a load miss pushes
     // its response — the refilled line's doubleword — in accept order.
@@ -1941,14 +2106,16 @@ module cache_cntrl #(
     //   outstanding read for the duration of a bootrom fetch — boot code
     //   runs one fetch at a time, which is the right trade for not
     //   duplicating the queue's blocking logic per target.
-    assign icache_rsp_o.wready = tag_init_done && (slot_outstanding[0] < 3'(SKID_DEPTH[0])) &&
-        !nc_busy[0] && !((acc_tgt[0] != TGT_CACHE) && (slot_outstanding[0] != 3'd0));
+    assign icache_rsp_o.wready = tag_init_done && !fi_hold &&
+        (slot_outstanding[0] < 3'(SKID_DEPTH[0])) && !nc_busy[0] &&
+        !((acc_tgt[0] != TGT_CACHE) && (slot_outstanding[0] != 3'd0));
     assign icache_rsp_o.rvalid = (rq_cnt_q[0] != 2'd0) && !rq_blk_q[0][0];
     assign icache_rsp_o.rdata = rq_q[0][0];
     assign icache_rsp_o.bvalid = 1'b0;  // posted stores, no B channel
 
-    assign dcache_rsp_o.wready = tag_init_done && (slot_outstanding[1] < 3'(SKID_DEPTH[1])) &&
-        !nc_busy[1] && !((acc_tgt[1] != TGT_CACHE) && (slot_outstanding[1] != 3'd0));
+    assign dcache_rsp_o.wready = tag_init_done && !fi_hold &&
+        (slot_outstanding[1] < 3'(SKID_DEPTH[1])) && !nc_busy[1] &&
+        !((acc_tgt[1] != TGT_CACHE) && (slot_outstanding[1] != 3'd0));
     assign dcache_rsp_o.rvalid = (rq_cnt_q[1] != 2'd0) && !rq_blk_q[1][0];
     assign dcache_rsp_o.rdata = rq_q[1][0];
     assign dcache_rsp_o.bvalid = 1'b0;  // posted stores, no B channel

@@ -595,3 +595,26 @@ The SDRAM model now enforces tRAS, tRC, auto-precharge (tRP after it) and
 tREFI in addition to tRCD/tRP/tRFC, models BL from the mode register, and
 flags any command during a burst; sim_top idles 40 us at the end so tREFI
 is actually exercised. Each check was mutation-tested.
+
+## Phase 12 — fence.i support (yarv-uc plan M7) — 2026-11-27
+
+`fencei_req_i` / `fencei_ack_o` on `cache_cntrl` (protocol in the port
+comment and CLAUDE.md). New FSM states S_FI_TAG / S_FI_CHK / S_FI_CLEAN /
+S_FI_ACK; the writeback reuses S_WB_READ / S_WB_ISSUE / S_WB_STREAM with
+the way and tag the scan found. The tag answer pulse that drives the lookup
+machinery is now qualified by an outstanding lookup (`slot_rsp_q`), so the
+flush's own D-tag reads cannot pose as a CPU lookup's answer.
+
+sim_top Phase FI: I caches a line, D rewrites it, I still sees the stale
+words, fence, I sees the new words; an unrelated dirty line reaches the
+SDRAM; D lines stay valid (load hits) and clean (a second fence takes the
+bare 256-cycle scan); a fence raised with an I miss in flight waits for
+it. Mutants caught: no I invalidate (FI4), no writeback (FI4, FI5), no
+drain (FI7).
+
+yosys flat `fpga_top` (req tied to 0 there, so a lower bound): logic cells
+2 929 -> 3 090, FF 845 -> 878, BSRAM 12.
+
+Open: the parent SoC (`sim/soc/sim_soc.sv`) must connect the two ports
+(Verilator treats a missing pin as an error); the flush is a full 128-set
+scan even when nothing is dirty (a dirty-line counter could skip it).
