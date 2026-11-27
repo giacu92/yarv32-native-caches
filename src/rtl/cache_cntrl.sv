@@ -392,8 +392,13 @@ module cache_cntrl #(
 
     always_comb begin
         for (int c = 0; c < N_CACHE; c++) begin
+            // A depth-1 port (the D-port) only ever uses slot 0 and queue
+            // entry 0: every selector below is tied to 0 for it, so slot 1's
+            // and entry 1's flops never load and synthesis drops them
+            // (M4b). The VERILATOR asserts at the bottom of the file check
+            // that the tied-off state is in fact never reached.
             if (!skid_valid_q[c][0]) slot_free[c] = 0;
-            else if (!skid_valid_q[c][1]) slot_free[c] = 1;
+            else if ((SKID_DEPTH[c] > 1) && !skid_valid_q[c][1]) slot_free[c] = 1;
             else slot_free[c] = 0;  // full: unreachable while wready=1
 
             if (skid_valid_q[c][0] && !slot_lookup_q[c][0]) slot_lookup_sel[c] = 0;
@@ -410,6 +415,12 @@ module cache_cntrl #(
 
             slot_miss_wait[c] = (skid_valid_q[c][0] && miss_seen_q[c][0]) ||
                 (skid_valid_q[c][1] && miss_seen_q[c][1]);
+
+            if (SKID_DEPTH[c] == 1) begin
+                slot_lookup_sel[c] = 0;
+                slot_rsp_sel[c]    = 0;
+                slot_miss_sel[c]   = 0;
+            end
 
             // Outstanding units: occupied skid slots plus unconsumed queue
             // entries. Every accepted read stays exactly one unit until the
@@ -444,6 +455,32 @@ module cache_cntrl #(
             default:  req_target = byp ? TGT_MEM : TGT_CACHE;
         endcase
     endfunction
+
+    // What a skid slot actually stores (M4b, 2026-11-22). Only the fields
+    // and bits something reads are kept; the rest are stored as constant
+    // zero so synthesis drops their flops and every mux behind them:
+    //   - addr: bits above SYS_MEM_BIT are ignored by the address map
+    //     (documented in yarv32_cache_pkg), so only [SYS_MEM_BIT:0] is kept;
+    //   - valid / rready: never read from a slot;
+    //   - I-port wdata / wstrb: the I-port is read-only, a store there is a
+    //     posted no-op that never uses its data.
+    // The CPU-facing protocol is unchanged: these are internal copies.
+    localparam int KEEP_ADDR_W = yarv32_cache_pkg::SYS_MEM_BIT + 1;
+    mem_req_t [N_CACHE-1:0] acc_req;
+    always_comb begin
+        acc_req[0] = '0;
+        acc_req[0].we = icache_req_i.we;
+        acc_req[0].addr = {
+            {(yarv32_cache_pkg::MEM_WIDTH - KEEP_ADDR_W) {1'b0}}, icache_req_i.addr[KEEP_ADDR_W-1:0]
+        };
+        acc_req[1] = '0;
+        acc_req[1].we = dcache_req_i.we;
+        acc_req[1].addr = {
+            {(yarv32_cache_pkg::MEM_WIDTH - KEEP_ADDR_W) {1'b0}}, dcache_req_i.addr[KEEP_ADDR_W-1:0]
+        };
+        acc_req[1].wdata = dcache_req_i.wdata;
+        acc_req[1].wstrb = dcache_req_i.wstrb;
+    end
 
     assign acc_tgt[0] = req_target(icache_req_i.addr, cache_bypass);
     assign acc_tgt[1] = req_target(dcache_req_i.addr, cache_bypass);
@@ -1043,7 +1080,7 @@ module cache_cntrl #(
             for (int c = 0; c < N_CACHE; c++) begin
                 // Accept: fill the first free slot (wready guarantees one).
                 if (cache_accept[c]) begin
-                    skid_q[c][slot_free[c]]        <= (c == 0) ? icache_req_i : dcache_req_i;
+                    skid_q[c][slot_free[c]]        <= acc_req[c];
                     skid_valid_q[c][slot_free[c]]  <= 1'b1;
                     slot_lookup_q[c][slot_free[c]] <= 1'b0;
                     slot_rsp_q[c][slot_free[c]]    <= 1'b0;
@@ -1120,7 +1157,7 @@ module cache_cntrl #(
                         if (cache_pop[c]) begin
                             // Unblocked head consumed this cycle: take its place.
                             rq_q[c][0] <= fsm_rsp_data;
-                        end else if (rq_cnt_q[c] == 2'd0) begin
+                        end else if ((SKID_DEPTH[c] == 1) || (rq_cnt_q[c] == 2'd0)) begin
                             rq_cnt_q[c] <= rq_cnt_q[c] + 2'd1;
                             rq_q[c][0]  <= fsm_rsp_data;
                         end else if (!rq_blk_q[c][0]) begin
@@ -1139,13 +1176,20 @@ module cache_cntrl #(
                     rq_q[c][0]     <= cache_push_data[c];
                     rq_blk_q[c][0] <= older_miss[c];
                 end else if (cache_push[c]) begin
-                    rq_cnt_q[c]                            <= rq_cnt_q[c] + 2'd1;
-                    rq_q[c][(rq_cnt_q[c]==2'd0)?0 : 1]     <= cache_push_data[c];
-                    rq_blk_q[c][(rq_cnt_q[c]==2'd0)?0 : 1] <= older_miss[c];
+                    rq_cnt_q[c] <= rq_cnt_q[c] + 2'd1;
+                    if ((SKID_DEPTH[c] == 1) || (rq_cnt_q[c] == 2'd0)) begin
+                        rq_q[c][0]     <= cache_push_data[c];
+                        rq_blk_q[c][0] <= older_miss[c];
+                    end else begin
+                        rq_q[c][1]     <= cache_push_data[c];
+                        rq_blk_q[c][1] <= older_miss[c];
+                    end
                 end else if (cache_pop[c]) begin
-                    rq_cnt_q[c]    <= rq_cnt_q[c] - 2'd1;
-                    rq_q[c][0]     <= rq_q[c][1];
-                    rq_blk_q[c][0] <= rq_blk_q[c][1];
+                    rq_cnt_q[c] <= rq_cnt_q[c] - 2'd1;
+                    if (SKID_DEPTH[c] > 1) begin
+                        rq_q[c][0]     <= rq_q[c][1];
+                        rq_blk_q[c][0] <= rq_blk_q[c][1];
+                    end
                 end
 
                 // FSM pickup of the oldest missed slot.
@@ -1882,6 +1926,24 @@ module cache_cntrl #(
     assign itag0_rsp_rdata  = itag_rsp[0].rdata;
     assign itag0_rsp_bvalid = itag_rsp[0].bvalid;
 
+`endif
+
+`ifdef VERILATOR
+    // M4b tie-offs: a depth-1 port (the D-port) never occupies slot 1 and
+    // never holds more than one queue entry. The selectors and queue writes
+    // above are tied to entry 0 for it on that premise; check it.
+    always_ff @(posedge clk_i) begin
+        if (rstn_i) begin
+            for (int c = 0; c < N_CACHE; c++) begin
+                if (SKID_DEPTH[c] == 1) begin
+                    assert (!skid_valid_q[c][1])
+                    else $fatal(1, "cache_cntrl: depth-1 port %0d occupied slot 1", c);
+                    assert (rq_cnt_q[c] <= 2'd1)
+                    else $fatal(1, "cache_cntrl: depth-1 port %0d queued %0d", c, rq_cnt_q[c]);
+                end
+            end
+        end
+    end
 `endif
 
 endmodule
