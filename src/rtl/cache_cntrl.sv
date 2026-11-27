@@ -1119,7 +1119,8 @@ module cache_cntrl #(
             for (int c = 0; c < N_CACHE; c++) begin
                 // Accept: fill the first free slot (wready guarantees one).
                 if (cache_accept[c]) begin
-                    skid_q[c][slot_free[c]] <= acc_req[c];
+                    for (int s = 0; s < N_SLOT; s++)
+                        if (slot_free[c] == SLOT_IDX_W'(s)) skid_q[c][s] <= acc_req[c];
                     // The new request is the younger one if the other slot
                     // is still occupied (and not being freed this cycle by
                     // anything but the accept itself); otherwise it is the
@@ -1588,7 +1589,10 @@ module cache_cntrl #(
             S_WB_CAP: begin
                 // Copy the beat into line_buf_q; after the last one the
                 // writeback streams out of the buffer.
-                line_buf_d[beat_q*MACRO_W+:MACRO_W] = fsm_victim_beat;
+                // Constant-index form (one 2:1 per beat), not a variable
+                // part-select write: see the way-request blocks.
+                for (int b = 0; b < BEATS; b++)
+                    if (beat_q == BEAT_W'(b)) line_buf_d[b*MACRO_W+:MACRO_W] = fsm_victim_beat;
                 beat_d                              = beat_q + 1'b1;
                 if (beat_q == BEAT_W'(BEATS - 1)) state_d = S_WB_ISSUE;
                 else state_d = S_WB_READ;
@@ -1632,7 +1636,8 @@ module cache_cntrl #(
                 // The controller's per-word data-valid strobe: rd_ready is a
                 // one-cycle pulse carrying the word on rd_data.
                 if (sdram_rd_ready) begin
-                    line_buf_d[burst_cnt_q*32+:32] = sdram_rd_data;
+                    for (int wd = 0; wd < BURST_LEN; wd++)
+                        if (burst_cnt_q == 4'(wd)) line_buf_d[wd*32+:32] = sdram_rd_data;
                     if ({28'd0, burst_cnt_q} == BURST_LEN - 1) state_d = S_UPDATE_TAG;
                     else begin
                         burst_cnt_d = burst_cnt_q + 1'b1;
