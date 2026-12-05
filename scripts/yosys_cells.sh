@@ -75,6 +75,8 @@ module cache_soc (
     input  wire        rstn_i,
     input  mem_req_t   icache_req_i,
     output mem_rsp_t   icache_rsp_o,
+    output wire        icache_wready_c_o,
+    output wire        icache_wready_nc_o,
     input  mem_req_t   dcache_req_i,
     output mem_rsp_t   dcache_rsp_o,
     input  wire        fencei_req_i,
@@ -93,7 +95,8 @@ module cache_soc (
     // The SoC's parameters (50 MHz core clock, no bootrom image).
     cache_cntrl #(.CLK_FREQ_MHZ(50)) u_cache (
         .clk_i, .rstn_i, .sdram_clk_i(clk_i),
-        .icache_req_i, .icache_rsp_o, .dcache_req_i, .dcache_rsp_o,
+        .icache_req_i, .icache_rsp_o, .icache_wready_c_o, .icache_wready_nc_o,
+        .dcache_req_i, .dcache_rsp_o,
         .fencei_req_i, .fencei_ack_o,
         .sdram_clk_o, .sdram_cke_o, .sdram_cs_n_o, .sdram_cas_n_o, .sdram_ras_n_o,
         .sdram_wen_n_o, .sdram_dqm_o, .sdram_addr_o, .sdram_ba_o, .sdram_dq_io,
@@ -106,6 +109,9 @@ SV
 # A ref older than the fence.i port (M7) has no fencei_* pins.
 grep -q fencei_req_i "$SRC/src/rtl/cache_cntrl.sv" ||
     sed -i '/fencei_/d' "$OUT/cache_soc.sv"
+# Nor does one older than the region-split I-port readies (soc-r9v).
+grep -q icache_wready_c_o "$SRC/src/rtl/cache_cntrl.sv" ||
+    sed -i 's/ \.icache_wready_c_o, \.icache_wready_nc_o,//;/icache_wready_n\?c_o/d' "$OUT/cache_soc.sv"
 
 sv2v -DVERILATOR -DNO_SIM_PLUSARGS --write="$OUT/design.v" "${SOURCES[@]}" "$OUT/cache_soc.sv"
 

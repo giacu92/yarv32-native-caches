@@ -74,33 +74,35 @@ module sim_top;
     cache_cntrl #(
         .BOOTROM_FILE("bootrom.hex")
     ) u_dut (
-        .clk_i        (clk),
-        .rstn_i       (rstn),
-        .sdram_clk_i  (clk),
-        .icache_req_i (icache_req),
-        .icache_rsp_o (icache_rsp),
-        .dcache_req_i (dcache_req),
-        .dcache_rsp_o (dcache_rsp),
-        .fencei_req_i (fencei_req),
-        .fencei_ack_o (fencei_ack),
-        .sdram_clk_o  (sdram_clk_o),
-        .sdram_cke_o  (sdram_cke_o),
-        .sdram_cs_n_o (sdram_cs_n_o),
-        .sdram_cas_n_o(sdram_cas_n_o),
-        .sdram_ras_n_o(sdram_ras_n_o),
-        .sdram_wen_n_o(sdram_wen_n_o),
-        .sdram_dqm_o  (sdram_dqm_o),
-        .sdram_addr_o (sdram_addr_o),
-        .sdram_ba_o   (sdram_ba_o),
-        .sdram_dq_io  (sdram_dq_io),
-        .dbg_state_o  (),               // board-only debug taps (see fpga_top)
-        .dbg_dport_o  (),
-        .dbg_cnt_o    (),
-        .dbg_acc_o    (),
-        .dbg_go_o     (),
-        .dbg_rsp_o    (),
-        .dbg_tick_o   (),
-        .dbg_hb_o     ()
+        .clk_i             (clk),
+        .rstn_i            (rstn),
+        .sdram_clk_i       (clk),
+        .icache_req_i      (icache_req),
+        .icache_rsp_o      (icache_rsp),
+        .icache_wready_c_o (),               // region-split readies: CPU-side timing only
+        .icache_wready_nc_o(),
+        .dcache_req_i      (dcache_req),
+        .dcache_rsp_o      (dcache_rsp),
+        .fencei_req_i      (fencei_req),
+        .fencei_ack_o      (fencei_ack),
+        .sdram_clk_o       (sdram_clk_o),
+        .sdram_cke_o       (sdram_cke_o),
+        .sdram_cs_n_o      (sdram_cs_n_o),
+        .sdram_cas_n_o     (sdram_cas_n_o),
+        .sdram_ras_n_o     (sdram_ras_n_o),
+        .sdram_wen_n_o     (sdram_wen_n_o),
+        .sdram_dqm_o       (sdram_dqm_o),
+        .sdram_addr_o      (sdram_addr_o),
+        .sdram_ba_o        (sdram_ba_o),
+        .sdram_dq_io       (sdram_dq_io),
+        .dbg_state_o       (),               // board-only debug taps (see fpga_top)
+        .dbg_dport_o       (),
+        .dbg_cnt_o         (),
+        .dbg_acc_o         (),
+        .dbg_go_o          (),
+        .dbg_rsp_o         (),
+        .dbg_tick_o        (),
+        .dbg_hb_o          ()
     );
 
     // Behavioral GW2AR embedded-SDRAM model on the raw pins: the real

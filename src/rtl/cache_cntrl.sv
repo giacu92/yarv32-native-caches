@@ -60,6 +60,20 @@ module cache_cntrl #(
     // ICACHE Interface
     input  mem_req_t icache_req_i,
     output mem_rsp_t icache_rsp_o,
+    // icache_rsp_o.wready split by the region of the request, both from
+    // flops only (timing, soc-r9v). wready depends combinationally on the
+    // request ADDRESS (bit SYS_MEM_BIT, cached vs uncached), and on the CPU
+    // side that address is the last-arriving signal of the cycle; with the
+    // two answers precomputed the requester can pick one with the address
+    // bit as its final 2:1:
+    //   icache_req_i.addr[SYS_MEM_BIT] == 0 -> icache_wready_c_o
+    //   icache_req_i.addr[SYS_MEM_BIT] == 1 -> icache_wready_nc_o
+    // CACHE_BYPASS is already folded into icache_wready_c_o (with bypass an
+    // SDRAM request is uncached too), so the requester needs only the bit.
+    // icache_rsp_o.wready itself is unchanged; a VERILATOR assert below
+    // checks it equals the selected split ready every cycle.
+    output wire      icache_wready_c_o,
+    output wire      icache_wready_nc_o,
 
     // DCACHE Interface
     input  mem_req_t dcache_req_i,
@@ -1124,7 +1138,13 @@ module cache_cntrl #(
     //               the single-outstanding D-port.
     // -------------------------------------------------------------
     logic [N_CACHE-1:0] cache_accept;
-    assign cache_accept[0] = icache_req_i.valid && icache_rsp_o.wready;
+    // The I side takes its accept from the region-split readies, with the
+    // address bit as the last 2:1 rather than through req_target's region
+    // decode: the CPU's issue address is its latest signal (yarv-uc
+    // soc-r12v, -0.487 ns into slot_lookup_q). Equal to valid && wready by
+    // the assert next to icache_wready_*_o.
+    assign cache_accept[0] = icache_req_i.valid &&
+        (icache_req_i.addr[yarv32_cache_pkg::SYS_MEM_BIT] ? icache_wready_nc_o : icache_wready_c_o);
     assign cache_accept[1] = dcache_req_i.valid && dcache_rsp_o.wready;
 
     // CPU consumed the queue head.
@@ -2129,6 +2149,20 @@ module cache_cntrl #(
     assign icache_rsp_o.wready = tag_init_done && !fi_hold &&
         (slot_outstanding[0] < 3'(SKID_DEPTH[0])) && !nc_busy[0] &&
         !((acc_tgt[0] != TGT_CACHE) && (slot_outstanding[0] != 3'd0));
+    // Region-split I-port readies (see the port list). The base terms are
+    // the address-independent part of wready above; an uncached request
+    // additionally needs the port idle.
+    wire icache_wready_base = tag_init_done && !fi_hold &&
+        (slot_outstanding[0] < 3'(SKID_DEPTH[0])) && !nc_busy[0];
+    assign icache_wready_nc_o = icache_wready_base && (slot_outstanding[0] == 3'd0);
+    assign icache_wready_c_o  = cache_bypass ? icache_wready_nc_o : icache_wready_base;
+`ifdef VERILATOR
+    always_ff @(posedge clk_i)
+        if (rstn_i)
+            assert (icache_rsp_o.wready == (icache_req_i.addr[yarv32_cache_pkg::SYS_MEM_BIT] ?
+                                            icache_wready_nc_o : icache_wready_c_o))
+            else $fatal(1, "cache: icache split wready differs from wready");
+`endif
     assign icache_rsp_o.rvalid = (rq_cnt_q[0] != 2'd0) && !rq_blk_q[0][0];
     assign icache_rsp_o.rdata = rq_q[0][0];
     assign icache_rsp_o.bvalid = 1'b0;  // posted stores, no B channel
