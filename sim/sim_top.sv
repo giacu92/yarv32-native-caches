@@ -1292,6 +1292,110 @@ module sim_top;
             end
         end
 
+        // ---- Phase Q: the I port's input register (in_q, soc-r15v). An
+        // accepted I request spends one cycle in in_q before it reaches a
+        // skid slot, and two rules must see it there. Every sample and
+        // every stimulus change is made at the falling edge, so the
+        // combinational readies are settled when read and the accept edge
+        // is exactly the next rising one.
+        begin
+            int guard;
+            bit seen_inq, fi_early, got_rsp, wr_low;
+            logic [63:0] q_rsp;
+            // Q1: an I request accepted in the cycle before fencei_req
+            // rises. In that cycle it is in in_q and in no slot, so the
+            // flush must not start until it has drained (fi_drained), or it
+            // would run with a request in flight. ADDR_FI_CODE holds
+            // FI_NEW0 (FI4 re-cached it): a hit.
+            @(negedge clk);
+            icache_req.valid  = 1'b1;
+            icache_req.we     = 1'b0;
+            icache_req.addr   = a64({1'b0, ADDR_FI_CODE});
+            icache_req.rready = 1'b1;
+            #1;
+            guard = 0;
+            while (!icache_rsp.wready && guard < 2000) begin
+                @(negedge clk);
+                guard = guard + 1;
+            end
+            @(posedge clk);  // accepted at this edge
+            @(negedge clk);
+            icache_req.valid = 1'b0;
+            fencei_req       = 1'b1;  // high in the cycle after the accept
+            seen_inq         = u_dut.in_v_q && !(|u_dut.skid_valid_q[0]);
+            fi_early         = 1'b0;
+            got_rsp          = 1'b0;
+            q_rsp            = '0;
+            guard            = 0;
+            while (!fencei_ack && guard < 20000) begin
+                // The flush must find the port drained when it starts.
+                if (u_dut.fi_q && (u_dut.in_v_q || (|u_dut.skid_valid_q[0]))) fi_early = 1'b1;
+                if (icache_rsp.rvalid && !got_rsp) begin
+                    got_rsp = 1'b1;
+                    q_rsp   = icache_rsp.rdata;
+                end
+                @(negedge clk);
+                guard = guard + 1;
+            end
+            @(negedge clk);
+            fencei_req = 1'b0;
+            @(negedge clk);
+            if (!seen_inq || fi_early || !got_rsp || q_rsp !== FI_NEW0 || guard >= 20000) begin
+                error_count = error_count + 1;
+                $display(
+                    "FAIL  Q1: I accept before fence.i (in_q=%0d early=%0d rsp=%0d %h, %0d cyc)",
+                    seen_inq, fi_early, got_rsp, q_rsp, guard);
+            end else begin
+                $display(
+                    "PASS  Q1: I accept the cycle before fence.i drains first (%h, ack %0d cyc)",
+                    q_rsp, guard);
+            end
+
+            // Q2: a CACHED I request offered in the cycle right after an
+            // UNCACHED (bootrom) accept. The uncached one is in in_q, not
+            // in a slot, so nc_busy cannot see it: in_nc must hold wready
+            // low, or the cached request would share the port with it.
+            o_rsp_n          = 0;
+            o_mon            = 1'b1;
+            icache_req.valid = 1'b1;
+            icache_req.addr  = a64(24'h80_0000 + 24'd48);
+            #1;
+            guard = 0;
+            while (!icache_rsp.wready && guard < 2000) begin
+                @(negedge clk);
+                guard = guard + 1;
+            end
+            @(posedge clk);  // the bootrom read is accepted at this edge
+            @(negedge clk);
+            icache_req.addr = a64({1'b0, ADDR_FI_CODE + 23'd8});  // FI_NEW1, a hit
+            #1;
+            wr_low = !icache_rsp.wready && !u_dut.icache_wready_c_o && u_dut.in_nc;
+            guard  = 0;
+            while (!icache_rsp.wready && guard < 2000) begin
+                @(negedge clk);
+                guard = guard + 1;
+            end
+            @(posedge clk);  // the cached read is accepted at this edge
+            @(negedge clk);
+            icache_req.valid = 1'b0;
+            guard            = 0;
+            while (o_rsp_n < 2 && guard < 2000) begin
+                @(negedge clk);
+                guard = guard + 1;
+            end
+            repeat (4) @(negedge clk);
+            o_mon = 1'b0;
+            if (!wr_low || o_rsp_n != 2 || o_rsp[0] !== boot_word(6) || o_rsp[1] !== FI_NEW1) begin
+                error_count = error_count + 1;
+                $display("FAIL  Q2: cached I after uncached accept (held=%0d n=%0d %h %h)", wr_low,
+                         o_rsp_n, o_rsp[0], o_rsp[1]);
+            end else begin
+                $display(
+                    "PASS  Q2: cached I offer after a bootrom accept held, then in order (%h %h)",
+                    o_rsp[0], o_rsp[1]);
+            end
+        end
+
         // ---- Phase W: idle tail. The phases above run for only a few
         // microseconds after the 200 us power-up hold, about one refresh
         // period, so the model's refresh-interval check (tREFI, 15.6 us)

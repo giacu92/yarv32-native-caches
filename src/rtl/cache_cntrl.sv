@@ -381,6 +381,15 @@ module cache_cntrl #(
     logic [N_CACHE-1:0][N_SLOT-1:0][1:0] slot_tgt_q;  // target of each occupied slot
     logic [N_CACHE-1:0][1:0] acc_tgt;  // target of the request being offered now
 
+    // I-port input register (see in_q below for the why).
+    logic [N_CACHE-1:0] cache_accept;  // request accepted this cycle
+    mem_req_t in_q;  // I request of the previous cycle (acc_req[0] fields)
+    logic in_v_q;  // ... was accepted
+    logic in_byp_q;  // CACHE_BYPASS at that accept
+    logic [1:0] in_tgt;  // target of in_q, frozen with the bypass bit of its accept
+    logic in_nc;  // in_q holds an accepted uncached request
+    logic in_launch;  // in_q launches its lookup this cycle, bypassing the skid
+
     // The uncached targets share one rule: a slot holding one is the only
     // thing outstanding on its port (see the wready gating), so ordering
     // against cached responses needs no extra machinery — there is nothing
@@ -498,7 +507,11 @@ module cache_cntrl #(
             // Outstanding units: occupied skid slots plus unconsumed queue
             // entries. Every accepted read stays exactly one unit until the
             // CPU consumes it, so the queue can never overflow SKID_DEPTH.
-            slot_outstanding[c] = 3'(skid_valid_q[c][0]) + 3'(skid_valid_q[c][1]) + 3'(rq_cnt_q[c]);
+            // The I port's input register is one more unit while it holds an
+            // accepted request (see in_q): the unit moves into a skid slot
+            // the next cycle, so the count per request is unchanged.
+            slot_outstanding[c] = 3'(skid_valid_q[c][0]) + 3'(skid_valid_q[c][1]) +
+                3'(rq_cnt_q[c]) + 3'((c == 0) ? in_v_q : 1'b0);
 
             // Context of the lookup answer arriving this cycle (if any):
             // its set and the victim way chosen for it. The tag macros'
@@ -557,6 +570,40 @@ module cache_cntrl #(
 
     assign acc_tgt[0] = req_target(icache_req_i.addr, cache_bypass);
     assign acc_tgt[1] = req_target(dcache_req_i.addr, cache_bypass);
+
+    // I-port input register (timing, yarv-uc soc-r15v). The I request is
+    // captured into in_q EVERY cycle with no enable, and in_v_q records
+    // whether that cycle was an accept; the skid insert, the target decode
+    // and the lookup launch all run one cycle later off these flops. Before
+    // this, cache_accept[0] -- the CPU's late fetch-issue valid/address --
+    // clock-enabled skid_q and cleared slot_lookup_q / slot_rsp_q /
+    // miss_seen_q directly, and PnR's worst paths ended there. Now the
+    // accept feeds exactly one flop (in_v_q).
+    //
+    // A cached request launches its lookup straight from in_q in the cycle
+    // after the accept (in_launch), the same cycle it would have launched
+    // from its skid slot before, so a cached hit keeps its latency. An
+    // older skid slot still waiting to launch goes first (in_q is always the
+    // youngest request), so launch order stays accept order; in_q is then
+    // inserted un-launched and launches from its slot. An uncached request
+    // starts one cycle later than before (it is serviced from its slot).
+    //
+    // in_v_q counts as outstanding (slot_outstanding) and an uncached in_q
+    // blocks the cached ready (in_nc, standing in for nc_busy for that one
+    // cycle), so every ready stays flop-derived and the port's occupancy
+    // rules are unchanged.
+    always_ff @(posedge clk_i) in_q <= acc_req[0];
+    always_ff @(posedge clk_i) begin
+        if (!rstn_i) begin
+            in_v_q   <= 1'b0;
+            in_byp_q <= 1'b0;
+        end else begin
+            in_v_q   <= cache_accept[0];
+            in_byp_q <= cache_bypass;
+        end
+    end
+    assign in_tgt = req_target(in_q.addr, in_byp_q);
+    assign in_nc  = in_v_q && (in_tgt != TGT_CACHE);
 
     // The uncached slot of each port (at most one, by the wready gating).
     always_comb begin
@@ -654,13 +701,18 @@ module cache_cntrl #(
     mem_req_t [N_CACHE-1:0] cache_req;
 
     always_comb begin
-        cache_req[0] = (slot_lookup_sel[0] != '0) ? skid_q[0][1] : skid_q[0][0];
+        cache_req[0] = in_launch ? in_q : (slot_lookup_sel[0] != '0) ? skid_q[0][1] : skid_q[0][0];
         cache_req[1] = skid_q[1][0];
     end
 
     // Lookup issue: exactly one tag+data macro lookup per accepted request
-    // (slot_lookup_q gates relaunch while the CPU holds rready=1).
+    // (slot_lookup_q gates relaunch while the CPU holds rready=1). skid_go is
+    // a launch from a skid slot; the I port can also launch straight from
+    // its input register (in_launch), never in the same cycle as skid_go[0].
     logic [N_CACHE-1:0] cache_lookup_go;
+    logic [N_CACHE-1:0] skid_go;
+
+    assign in_launch = in_v_q && (in_tgt == TGT_CACHE) && !fsm_lookup_gate[0] && !skid_go[0];
 
     always_comb begin
         for (int c = 0; c < N_CACHE; c++) begin
@@ -675,11 +727,13 @@ module cache_cntrl #(
             // serviced by the bootrom/register/bypass logic instead, and a
             // tag lookup for it would be a lookup of an address that has no
             // tag (0x80_0000 aliases onto set 0 of the cache).
-            cache_lookup_go[c] =
+            skid_go[c] =
                 ((skid_valid_q[c][0] && !slot_lookup_q[c][0] && (slot_tgt_q[c][0] == TGT_CACHE)) ||
                  (skid_valid_q[c][1] && !slot_lookup_q[c][1] && (slot_tgt_q[c][1] == TGT_CACHE))) &&
                 !fsm_lookup_gate[c];
         end
+        cache_lookup_go[0] = skid_go[0] || in_launch;
+        cache_lookup_go[1] = skid_go[1];
     end
 
     // One response pulse per lookup: itag_rsp/dtag_rsp rvalid are identical
@@ -1137,7 +1191,6 @@ module cache_cntrl #(
     //               as outstanding the whole time, so wready stays low on
     //               the single-outstanding D-port.
     // -------------------------------------------------------------
-    logic [N_CACHE-1:0] cache_accept;
     // The I side takes its accept from the region-split readies, with the
     // address bit as the last 2:1 rather than through req_target's region
     // decode: the CPU's issue address is its latest signal (yarv-uc
@@ -1146,6 +1199,17 @@ module cache_cntrl #(
     assign cache_accept[0] = icache_req_i.valid &&
         (icache_req_i.addr[yarv32_cache_pkg::SYS_MEM_BIT] ? icache_wready_nc_o : icache_wready_c_o);
     assign cache_accept[1] = dcache_req_i.valid && dcache_rsp_o.wready;
+
+    // Skid insert, per port: the D port inserts its live accept, the I port
+    // its input register (see in_q). cache_accept[0] reaches no skid state.
+    logic [N_CACHE-1:0] slot_insert;
+    mem_req_t [N_CACHE-1:0] insert_req;
+    logic [N_CACHE-1:0][1:0] insert_tgt;
+    logic [N_CACHE-1:0] insert_launch;  // lookup launched in the insert cycle
+    assign slot_insert   = {cache_accept[1], in_v_q};
+    assign insert_req    = {acc_req[1], in_q};
+    assign insert_tgt    = {acc_tgt[1], in_tgt};
+    assign insert_launch = {1'b0, in_launch};
 
     // CPU consumed the queue head.
     logic [N_CACHE-1:0] cache_pop;
@@ -1206,24 +1270,36 @@ module cache_cntrl #(
             end
         end else begin
             for (int c = 0; c < N_CACHE; c++) begin
-                // Accept: fill the first free slot (wready guarantees one).
-                if (cache_accept[c]) begin
+                // Insert: fill the first free slot (wready at the accept
+                // guarantees one). The D port inserts the live accept; the I
+                // port inserts its input register one cycle after the accept
+                // (in_q), already marked launched when in_launch took it
+                // straight to the macros this cycle.
+                //
+                // Every per-slot write is a loop over CONSTANT slot indices
+                // compared against the selector, never x[slot_free] <= ...:
+                // a dynamic-index write is lowered to a RAM-style write port
+                // (RAMOUT/RAMREG in the Gowin netlist). Same function.
+                if (slot_insert[c]) begin
                     for (int s = 0; s < N_SLOT; s++) begin
-                        if (slot_free[c] == SLOT_IDX_W'(s)) skid_q[c][s] <= acc_req[c];
+                        if (slot_free[c] == SLOT_IDX_W'(s)) begin
+                            skid_q[c][s]        <= insert_req[c];
+                            skid_valid_q[c][s]  <= 1'b1;
+                            slot_lookup_q[c][s] <= insert_launch[c];
+                            slot_rsp_q[c][s]    <= insert_launch[c];
+                            miss_seen_q[c][s]   <= 1'b0;
+                            slot_miss_q[c][s]   <= 1'b0;
+                            // Target decoded from the address (and the bypass
+                            // bit as it stood at the accept), frozen for the
+                            // slot's lifetime.
+                            slot_tgt_q[c][s]    <= insert_tgt[c];
+                        end
                     end
                     // The new request is the younger one if the other slot
                     // is still occupied (and not being freed this cycle by
-                    // anything but the accept itself); otherwise it is the
+                    // anything but the insert itself); otherwise it is the
                     // only, hence oldest, request.
                     old_slot_q[c] <= skid_valid_q[c][~slot_free[c]] ? ~slot_free[c] : slot_free[c];
-                    skid_valid_q[c][slot_free[c]] <= 1'b1;
-                    slot_lookup_q[c][slot_free[c]] <= 1'b0;
-                    slot_rsp_q[c][slot_free[c]] <= 1'b0;
-                    miss_seen_q[c][slot_free[c]] <= 1'b0;
-                    slot_miss_q[c][slot_free[c]] <= 1'b0;
-                    // Target decoded from the address (and the bypass bit
-                    // as it stands NOW) and frozen for the slot's lifetime.
-                    slot_tgt_q[c][slot_free[c]] <= acc_tgt[c];
                 end
 
                 // Uncached slot started: the bootrom read has been launched,
@@ -1239,12 +1315,21 @@ module cache_cntrl #(
                 // not come through here: it retires at the FSM's unstall.
                 if (nc_free[c]) skid_valid_q[c][nc_sel[c]] <= 1'b0;
 
-                // Lookup launch for the (single) un-launched slot.
+                // Lookup launch for the (single) un-launched slot. A launch
+                // straight from the I input register (in_launch) has already
+                // marked its slot in the insert above; only the compare
+                // context is common to both.
+                if (skid_go[c]) begin
+                    for (int s = 0; s < N_SLOT; s++) begin
+                        if (slot_lookup_sel[c] == SLOT_IDX_W'(s)) begin
+                            slot_lookup_q[c][s] <= 1'b1;
+                            slot_rsp_q[c][s]    <= 1'b1;
+                        end
+                    end
+                end
                 if (cache_lookup_go[c]) begin
-                    slot_lookup_q[c][slot_lookup_sel[c]] <= 1'b1;
-                    slot_rsp_q[c][slot_lookup_sel[c]]    <= 1'b1;
-                    cmp_tag_q[c]                         <= tag[c];
-                    cmp_we_q[c]                          <= cache_req[c].we;
+                    cmp_tag_q[c] <= tag[c];
+                    cmp_we_q[c]  <= cache_req[c].we;
                 end
 
                 // Tag answer for the slot it belongs to (answer order =
@@ -1528,7 +1613,9 @@ module cache_cntrl #(
     // A fence.i is being requested (and not yet answered): hold both
     // ports' accepts. The flush starts once nothing accepted is in flight.
     wire fi_hold = (fencei_req_i && !fi_wait_low_q) || fi_q;
-    wire fi_drained = !(|skid_valid_q[0]) && !(|skid_valid_q[1]);
+    // in_v_q: an I request accepted in the cycle before the req rose sits in
+    // the input register, not yet in a slot -- it must drain too.
+    wire fi_drained = !(|skid_valid_q[0]) && !(|skid_valid_q[1]) && !in_v_q;
     wire fi_start = fencei_req_i && !fi_wait_low_q && fi_drained;
 
     assign fencei_ack_o = (state_q == S_FI_ACK);
@@ -2146,14 +2233,17 @@ module cache_cntrl #(
     //   outstanding read for the duration of a bootrom fetch — boot code
     //   runs one fetch at a time, which is the right trade for not
     //   duplicating the queue's blocking logic per target.
+    // in_nc: the uncached request accepted LAST cycle sits in the input
+    // register and is not yet in a slot, so nc_busy cannot see it; it must
+    // still stay alone on the port.
     assign icache_rsp_o.wready = tag_init_done && !fi_hold &&
-        (slot_outstanding[0] < 3'(SKID_DEPTH[0])) && !nc_busy[0] &&
+        (slot_outstanding[0] < 3'(SKID_DEPTH[0])) && !nc_busy[0] && !in_nc &&
         !((acc_tgt[0] != TGT_CACHE) && (slot_outstanding[0] != 3'd0));
     // Region-split I-port readies (see the port list). The base terms are
     // the address-independent part of wready above; an uncached request
     // additionally needs the port idle.
     wire icache_wready_base = tag_init_done && !fi_hold &&
-        (slot_outstanding[0] < 3'(SKID_DEPTH[0])) && !nc_busy[0];
+        (slot_outstanding[0] < 3'(SKID_DEPTH[0])) && !nc_busy[0] && !in_nc;
     assign icache_wready_nc_o = icache_wready_base && (slot_outstanding[0] == 3'd0);
     assign icache_wready_c_o  = cache_bypass ? icache_wready_nc_o : icache_wready_base;
 `ifdef VERILATOR
@@ -2162,6 +2252,25 @@ module cache_cntrl #(
             assert (icache_rsp_o.wready == (icache_req_i.addr[yarv32_cache_pkg::SYS_MEM_BIT] ?
                                             icache_wready_nc_o : icache_wready_c_o))
             else $fatal(1, "cache: icache split wready differs from wready");
+
+    // I-port input register premises (see in_q).
+    always_ff @(posedge clk_i) begin
+        if (rstn_i) begin
+            // The accept's ready counted in_q's own unit, so a slot is free
+            // for it the cycle after.
+            assert (!in_v_q || !(&skid_valid_q[0]))
+            else $fatal(1, "cache: I input register holds a request but both slots are full");
+            // At most one cached slot ever waits to launch: slot_lookup_sel
+            // picks by index, so two would launch out of accept order.
+            assert (
+                !((skid_valid_q[0][0] && !slot_lookup_q[0][0] && (slot_tgt_q[0][0] == TGT_CACHE)) &&
+                  (skid_valid_q[0][1] && !slot_lookup_q[0][1] && (slot_tgt_q[0][1] == TGT_CACHE))))
+            else $fatal(1, "cache: two un-launched cached I slots");
+            // One lookup per cycle: the input register yields to a waiting slot.
+            assert (!(skid_go[0] && in_launch))
+            else $fatal(1, "cache: skid launch and input-register launch together");
+        end
+    end
 `endif
     assign icache_rsp_o.rvalid = (rq_cnt_q[0] != 2'd0) && !rq_blk_q[0][0];
     assign icache_rsp_o.rdata = rq_q[0][0];

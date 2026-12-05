@@ -456,6 +456,15 @@ response queue's ordering machinery: while one is in flight there is
 nothing else in flight to order it against. The cost is the I port's
 second outstanding read for the duration of a bootrom fetch.
 
+The I port registers its request first (`in_q` / `in_v_q`, 2026-12-05,
+yarv-uc soc-r15v timing): the accept loads one flop, and the skid insert,
+the target decode and the lookup launch run a cycle later from it. A
+cached request launches straight from `in_q` (`in_launch`), so a cached
+hit is still 3 cycles accept->rvalid; an uncached I request (bootrom,
+register, bypass) costs one cycle more. `in_v_q` counts as outstanding,
+an uncached `in_q` holds the cached ready low (`in_nc`), and fence.i waits
+for `in_q` to drain; `sim_top` Phase Q checks the last two.
+
 ## Current state / known TODOs
 
 Hit *detection* is combinational (parallel tag compare) and never enters
