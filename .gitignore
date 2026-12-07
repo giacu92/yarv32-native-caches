@@ -1,6 +1,7 @@
 # Simulation build artefacts and waveforms (gate-level runs drop a VCD
 # wherever they are invoked from, not just under sim/)
 sim/obj_dir/
+sim/obj_dir_*/
 sim/obj_bist/
 sim/obj_xdir/
 sim/obj_xbist/

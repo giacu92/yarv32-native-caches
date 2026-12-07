@@ -45,7 +45,11 @@ import yarv32_cache_pkg::*;
  *   W: idle tail (40 us) so the SDRAM model checks the refresh interval.
  */
 
-module sim_top;
+module sim_top #(
+    // Forwarded to cache_cntrl, one bit per port, [0] = I, [1] = D
+    // (make VPARAMS=-GHIT_LAT2=3 for both).
+    parameter int HIT_LAT2 = 0
+);
 
     logic clk;
     logic rstn;
@@ -72,7 +76,8 @@ module sim_top;
     wire      [31:0] sdram_dq_io;
 
     cache_cntrl #(
-        .BOOTROM_FILE("bootrom.hex")
+        .BOOTROM_FILE("bootrom.hex"),
+        .HIT_LAT2    (2'(HIT_LAT2))
     ) u_dut (
         .clk_i             (clk),
         .rstn_i            (rstn),

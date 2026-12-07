@@ -676,3 +676,20 @@ not worth the risk of a GowinSynthesis that behaves the same way.
 - Uncached paths (bootrom arbitration, CSR, bypass) and the fence.i scan.
 Further cuts would change the protocol (drop the queue, I-port depth 1) or
 cost a cycle per miss (re-read the victim tag at FSM pickup).
+
+## Phase 14 — 2-cycle load hits (yarv-uc D79) — 2026-12-07
+
+- [x] `HIT_LAT2` (per port, default off): a hit the line table (`pe_*`,
+  `HIT_PRED_N` = 8) predicted at lookup launch is answered in the tag-answer
+  cycle, 2 cycles accept->rvalid instead of 3. rvalid from flops, rdata off
+  the data macros through a flop-selected 3:1; the queue still takes the
+  response when the requester does not. Off = bit-for-bit the old design.
+  See CLAUDE.md ("I port registers its request first", next paragraph).
+- [x] Sim: sim_top / bist / xrun / `+RAM_GARBAGE` green with 0 and 3;
+  VERILATOR asserts for prediction = hit in the predicted way, early =
+  queued response, early rvalid = its full form, accept-order delivery on
+  both ports. Three RTL mutants (no refill kill, early past an older miss,
+  wrong data way) each caught in the SoC sim.
+- [ ] PnR (owner): the D-side early rdata starts at a data BSRAM and runs
+  through the core's load align into the forwarding mux; the I side lands in
+  fetch-buffer flops. If the D side does not close, ship `HIT_LAT2 = 2'b01`.

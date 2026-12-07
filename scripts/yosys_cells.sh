@@ -106,6 +106,13 @@ module cache_soc (
 endmodule
 SV
 
+# CACHE_PARAMS: extra cache_cntrl parameter overrides for an A/B, e.g.
+# CACHE_PARAMS=".HIT_LAT2(2'b11)" or ".CACHE_SIZE(14)".
+if [ -n "${CACHE_PARAMS:-}" ]; then
+    sed -i "s|cache_cntrl #(.CLK_FREQ_MHZ(50))|cache_cntrl #(.CLK_FREQ_MHZ(50), ${CACHE_PARAMS})|" \
+        "$OUT/cache_soc.sv"
+fi
+
 # A ref older than the fence.i port (M7) has no fencei_* pins.
 grep -q fencei_req_i "$SRC/src/rtl/cache_cntrl.sv" ||
     sed -i '/fencei_/d' "$OUT/cache_soc.sv"

@@ -14,7 +14,11 @@ VERILATOR ?= verilator
 GTKWAVE   ?= gtkwave
 
 TOP       := sim_top
-VTOP      := obj_dir/V$(TOP)
+# VPARAMS: -G overrides for an A/B build (e.g. VPARAMS=-GHIT_LAT2=1); each
+# distinct VPARAMS builds into its own obj_dir_<hash>.
+VPARAMS   ?=
+OBJ       := obj_dir$(if $(strip $(VPARAMS)),_$(shell printf '%s' '$(strip $(VPARAMS))' | md5sum | cut -c1-8))
+VTOP      := $(OBJ)/V$(TOP)
 VCD       := sim_top.vcd
 
 # Sources: package first, then RTL, then the SDRAM controller (git
@@ -63,7 +67,7 @@ run: build
 	$(VTOP) $(RUN_ARGS)
 
 build:
-	$(VERILATOR) $(VFLAGS) --top-module $(TOP) -Mdir obj_dir -o V$(TOP) \
+	$(VERILATOR) $(VFLAGS) $(VPARAMS) --top-module $(TOP) -Mdir $(OBJ) -o V$(TOP) \
 	    $(RTL_PKG) $(RTL) $(SIM_RTL)
 
 wave: run
@@ -80,7 +84,7 @@ bist-build:
 
 # Same two simulations, with uninitialised state randomised (see XFLAGS).
 xrun:
-	$(VERILATOR) $(VFLAGS) $(XFLAGS) --top-module $(TOP) -Mdir obj_xdir -o V$(TOP)_x \
+	$(VERILATOR) $(VFLAGS) $(XFLAGS) $(VPARAMS) --top-module $(TOP) -Mdir obj_xdir -o V$(TOP)_x \
 	    $(RTL_PKG) $(RTL) $(SIM_RTL)
 	obj_xdir/V$(TOP)_x
 
@@ -97,4 +101,4 @@ lint-fpga:
 	    -Wno-MULTIDRIVEN --top-module fpga_top $(RTL_PKG) $(RTL) $(FPGA_RTL)
 
 clean:
-	rm -rf obj_dir obj_bist obj_xdir obj_xbist $(VCD) $(BIST_VCD)
+	rm -rf obj_dir obj_dir_* obj_bist obj_xdir obj_xbist $(VCD) $(BIST_VCD)

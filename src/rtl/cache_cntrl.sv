@@ -46,7 +46,27 @@ module cache_cntrl #(
     // Power-on value of the control register (see CSR_W / CSR_BIT_BYPASS
     // in the package). Default 0: caches enabled, bypass off — the
     // behaviour of the design before the register existed.
-    parameter logic [CSR_W-1:0] CSR_RST_VAL = '0
+    parameter logic [CSR_W-1:0] CSR_RST_VAL = '0,
+    // Cached load hit latency, accept -> rvalid (yarv-uc D79, 2026-12-07),
+    // one bit per port: [0] = I port, [1] = D port.
+    //   a port's bit = 0: 3 cycles on every hit -- the hit is pushed into
+    //          the response queue in the tag-answer cycle and rvalid rises
+    //          from the queue the cycle after. The behaviour of every build
+    //          before this parameter (2'b00 is bit-for-bit that design).
+    //   a port's bit = 1: 2 cycles on a hit the line table below has
+    //          vouched for: the response is driven to the requester IN the
+    //          tag-answer cycle, rvalid from flops and rdata off the data
+    //          macros through a 3:1 mux whose selects are flops (see "Hit
+    //          latency 2"). Every other hit, and every miss, keeps the
+    //          3-cycle path.
+    // Per port because the two responses land on very different paths in
+    // the core (the I side in fetch-buffer flops, the D side through load
+    // align and the forwarding mux), so PnR can keep one and drop the other.
+    parameter bit [1:0] HIT_LAT2 = 2'b00,
+    // HIT_LAT2 line table depth per cache (entries; see "Hit latency 2").
+    // A coverage parameter: each entry is ~20 flops and two set/tag
+    // comparators; it never changes which responses are correct.
+    parameter int HIT_PRED_N = 8
 ) (
     input wire clk_i,
     input wire rstn_i,
@@ -1234,6 +1254,210 @@ module cache_cntrl #(
     assign older_miss[0] = (|slot_miss_q[0]) || slot_miss_wait[0];
     assign older_miss[1] = (|slot_miss_q[1]) || slot_miss_wait[1];
 
+    // -------------------------------------------------------------
+    // Hit latency 2 (HIT_LAT2, yarv-uc D79, 2026-12-07)
+    //
+    // A hit is known only from the tag compare on the tag macros'
+    // registered output, in the tag-answer cycle. Driving rvalid from that
+    // compare would hang the requester's whole response cone (the core's
+    // stall, writeback and forwarding logic) off a BSRAM output plus an
+    // 11-bit compare; putting the live request address on the macros a
+    // cycle earlier instead would put the fetch predictor's adder / the
+    // LSU's address on BSRAM address pins. Neither is acceptable here.
+    //
+    // Instead a hit is PREDICTED in the launch cycle, from flops, and the
+    // prediction is registered: a small per-cache line table (pe_*,
+    // HIT_PRED_N entries) holds the {set, tag, way} of lines the tag macros
+    // are known to hold, and a lookup whose {set, tag} matches an entry --
+    // or matches the line of a hit answering in the same cycle -- is
+    // flagged pred_q. In the answer cycle a flagged lookup is a hit by
+    // construction (asserted), so the response goes straight out: rvalid is
+    // pred_q and queue state (flops), rdata is the predicted way's data
+    // macro output (way select pred_way_q, a flop). The tag compare still
+    // runs and still pushes the queue: if the requester does not take the
+    // response this cycle it is delivered from the queue next cycle,
+    // unchanged (same data). A hit the table did not flag is delivered from
+    // the queue, as before.
+    //
+    // Entries are filled by hits (a line not yet in the table replaces the
+    // round-robin entry) and by the miss FSM's refill tag write, which
+    // installs the line just refilled. The table stays exact because the
+    // only tag writes that change a tag or a valid bit are
+    //   - the reset sweep and a fence.i flush: the table is cleared;
+    //   - a refill's tag write into (set, victim way): it kills the entry
+    //     naming that slot. The victim way's data is overwritten beat by
+    //     beat BEFORE that write, but lookups on the cache are gated
+    //     (fsm_lookup_gate) from the first beat to the tag write, so no
+    //     prediction is made against the slot in that window; hits answered
+    //     while the gate is up are not installed.
+    // A store hit's dirty-bit write changes neither tag nor valid.
+    // -------------------------------------------------------------
+    localparam int PE_N = (HIT_PRED_N < 1) ? 1 : HIT_PRED_N;
+    localparam int PE_IDX_W = (PE_N > 1) ? $clog2(PE_N) : 1;
+
+    logic [N_CACHE-1:0][N_WAY-1:0] way_hit;  // per-cache way-hit vector (tag answer)
+    logic [N_CACHE-1:0][NBIT_WAY-1:0] hit_way;  // its index
+    assign way_hit[0] = icache_way_hit;
+    assign way_hit[1] = dcache_way_hit;
+    always_comb begin
+        for (int c = 0; c < N_CACHE; c++) begin
+            hit_way[c] = '0;
+            for (int i = N_WAY - 1; i >= 0; i--) begin
+                if (way_hit[c][i]) hit_way[c] = NBIT_WAY'(i);
+            end
+        end
+    end
+
+    logic [N_CACHE-1:0][PE_N-1:0] pe_v_q;  // line table: entry valid
+    logic [N_CACHE-1:0][PE_N-1:0][NBIT_SET_IDX-1:0] pe_set_q;
+    logic [N_CACHE-1:0][PE_N-1:0][TAG_FIELD_W-1:0] pe_tag_q;
+    logic [N_CACHE-1:0][PE_N-1:0][NBIT_WAY-1:0] pe_way_q;
+    logic [N_CACHE-1:0][PE_IDX_W-1:0] pe_ptr_q;  // next entry to replace
+    logic [N_CACHE-1:0] pred_q;  // the LOAD answering now was predicted a hit
+    logic [N_CACHE-1:0] seen_q;  // the lookup answering now matched the table (any op)
+    logic [N_CACHE-1:0][NBIT_WAY-1:0] pred_way_q;  // ... in this way
+    logic [N_CACHE-1:0] fast_v;  // deliver that hit this cycle
+    logic [N_CACHE-1:0][yarv32_cache_pkg::MEM_WIDTH-1:0] fast_data;
+
+    // Refill tag write (valid line) of each cache, and its {set, tag}.
+    logic [N_CACHE-1:0] fsm_tag_fill;
+    assign fsm_tag_fill[0] = fsm_itag_write && fsm_tag_req.wdata[0];
+    assign fsm_tag_fill[1] = fsm_dtag_write && fsm_tag_req.wdata[0];
+    wire [NBIT_SET_IDX-1:0] fsm_tag_set = fsm_tag_req.addr[TAG_BYTES_W+:NBIT_SET_IDX];
+    wire [ TAG_FIELD_W-1:0] fsm_tag_tag = fsm_tag_req.wdata[2+:TAG_FIELD_W];
+
+    if (HIT_LAT2 != 2'b00) begin : g_hit2
+        logic [N_CACHE-1:0][PE_N-1:0] m_entry;  // launch: entry matches the lookup
+        logic [N_CACHE-1:0] m_any, m_fwd;
+        logic [N_CACHE-1:0][NBIT_WAY-1:0] m_way;
+        logic [N_CACHE-1:0] ins_v;  // install a line this cycle ...
+        logic [N_CACHE-1:0][NBIT_SET_IDX-1:0] ins_set;
+        logic [N_CACHE-1:0][TAG_FIELD_W-1:0] ins_tag;
+        logic [N_CACHE-1:0][NBIT_WAY-1:0] ins_way;
+        logic [N_CACHE-1:0] ins_dup;  // ... unless it is already there
+        logic [N_CACHE-1:0][PE_N-1:0] pe_kill;  // entry names the refilled slot
+        always_comb begin
+            for (int c = 0; c < N_CACHE; c++) begin
+                // Launch-cycle match against the table, and against a hit
+                // answering this very cycle (the I port launches one lookup
+                // per cycle; its second fetch of a line is in flight before
+                // the first one's answer can reach the table). A line sits
+                // in at most one entry, so the way is an OR of the matches.
+                m_way[c] = '0;
+                for (int e = 0; e < PE_N; e++) begin
+                    m_entry[c][e] = pe_v_q[c][e] && (pe_set_q[c][e] == set_idx[c]) &&
+                        (pe_tag_q[c][e] == tag[c]);
+                    if (m_entry[c][e]) m_way[c] |= pe_way_q[c][e];
+                end
+                m_any[c] = |m_entry[c];
+                m_fwd[c] = cache_hit_pulse[c] && (rsp_set[c] == set_idx[c]) &&
+                    (cmp_tag_q[c] == tag[c]);
+
+                // Install: the refill's line, else a hit answered outside the
+                // gate. From flops (and, for a hit's way, the tag compare)
+                // into flops only.
+                if (fsm_tag_fill[c]) begin
+                    ins_v[c]   = 1'b1;
+                    ins_set[c] = fsm_tag_set;
+                    ins_tag[c] = fsm_tag_tag;
+                    ins_way[c] = fsm_victim_way;
+                end else begin
+                    ins_v[c]   = cache_hit_pulse[c] && !fsm_lookup_gate[c];
+                    ins_set[c] = rsp_set[c];
+                    ins_tag[c] = cmp_tag_q[c];
+                    ins_way[c] = hit_way[c];
+                end
+                // A hit whose lookup matched at launch (the table, or the
+                // line being installed that cycle) is already there. A
+                // refilled line cannot be: it was missing. Skipping a
+                // re-install can only cost coverage, never correctness.
+                ins_dup[c] = !fsm_tag_fill[c] && seen_q[c];
+                for (int e = 0; e < PE_N; e++) begin
+                    pe_kill[c][e] = fsm_tag_fill[c] && pe_v_q[c][e] &&
+                        (pe_set_q[c][e] == fsm_tag_set) && (pe_way_q[c][e] == fsm_victim_way);
+                end
+            end
+        end
+
+        always_ff @(posedge clk_i) begin
+            if (!rstn_i) begin
+                pe_v_q     <= '0;
+                pe_set_q   <= '0;
+                pe_tag_q   <= '0;
+                pe_way_q   <= '0;
+                pe_ptr_q   <= '0;
+                pred_q     <= '0;
+                seen_q     <= '0;
+                pred_way_q <= '0;
+            end else begin
+                for (int c = 0; c < N_CACHE; c++) begin
+                    // The answer comes exactly one cycle after the launch
+                    // (macro rready tied high), so pred_q is read in the
+                    // cycle after it is written, as cmp_tag_q is.
+                    seen_q[c] <= cache_lookup_go[c] && (m_any[c] || m_fwd[c]);
+                    pred_q[c] <= HIT_LAT2[c] && cache_lookup_go[c] && (m_any[c] || m_fwd[c]) &&
+                        !cache_req[c].we;
+                    if (cache_lookup_go[c]) pred_way_q[c] <= m_fwd[c] ? hit_way[c] : m_way[c];
+
+                    if (!tag_init_done || fi_q) begin
+                        pe_v_q[c] <= '0;
+                    end else begin
+                        for (int e = 0; e < PE_N; e++) begin
+                            if (pe_kill[c][e]) pe_v_q[c][e] <= 1'b0;
+                        end
+                        if (ins_v[c] && !ins_dup[c]) begin
+                            for (int e = 0; e < PE_N; e++) begin
+                                if (pe_ptr_q[c] == PE_IDX_W'(e)) begin
+                                    pe_v_q[c][e]   <= 1'b1;
+                                    pe_set_q[c][e] <= ins_set[c];
+                                    pe_tag_q[c][e] <= ins_tag[c];
+                                    pe_way_q[c][e] <= ins_way[c];
+                                end
+                            end
+                            pe_ptr_q[c] <= (pe_ptr_q[c] == PE_IDX_W'(PE_N - 1)) ? '0 :
+                                pe_ptr_q[c] + 1'b1;
+                        end
+                    end
+                end
+            end
+        end
+
+        // Deliver now: a predicted load hit with nothing older owed to the
+        // requester -- queue empty, no older miss unresolved, and not the
+        // unstall cycle (whose queue update takes priority). Every term is
+        // a flop or a flop-only function, never the tag compare. pred_q
+        // implies the tag answer is this cycle (it always is, one cycle
+        // after the launch) and a load. On the single-outstanding D port
+        // the other three hold by construction whenever its only slot is
+        // answering, so its early rvalid is the pred_q flop alone. The
+        // full expression is fast_ref, asserted equal below.
+        always_comb begin
+            for (int c = 0; c < N_CACHE; c++) begin
+                if (SKID_DEPTH[c] == 1) fast_v[c] = pred_q[c];
+                else
+                    fast_v[c] = pred_q[c] && (rq_cnt_q[c] == 2'd0) && !older_miss[c] &&
+                        !fsm_unstall[c];
+            end
+            fast_data[0] = imem_rsp_d[0].rdata;
+            fast_data[1] = dmem_rsp_d[0].rdata;
+            for (int i = 1; i < N_WAY; i++) begin
+                if (pred_way_q[0] == NBIT_WAY'(i)) fast_data[0] = imem_rsp_d[i].rdata;
+                if (pred_way_q[1] == NBIT_WAY'(i)) fast_data[1] = dmem_rsp_d[i].rdata;
+            end
+        end
+    end else begin : g_hit3
+        assign pe_v_q     = '0;
+        assign pe_set_q   = '0;
+        assign pe_tag_q   = '0;
+        assign pe_way_q   = '0;
+        assign pe_ptr_q   = '0;
+        assign pred_q     = '0;
+        assign seen_q     = '0;
+        assign pred_way_q = '0;
+        assign fast_v     = '0;
+        assign fast_data  = '0;
+    end
+
     always_ff @(posedge clk_i) begin
         if (!rstn_i) begin
             for (int c = 0; c < N_CACHE; c++) begin
@@ -2272,15 +2496,19 @@ module cache_cntrl #(
         end
     end
 `endif
-    assign icache_rsp_o.rvalid = (rq_cnt_q[0] != 2'd0) && !rq_blk_q[0][0];
-    assign icache_rsp_o.rdata = rq_q[0][0];
+    // HIT_LAT2: a predicted hit with an empty queue is delivered in its
+    // tag-answer cycle (fast_v / fast_data, see "Hit latency 2"). The rdata
+    // select is a flop (queue non-empty), so with HIT_LAT2 = 0 both reduce
+    // to the queue head exactly.
+    assign icache_rsp_o.rvalid = ((rq_cnt_q[0] != 2'd0) && !rq_blk_q[0][0]) || fast_v[0];
+    assign icache_rsp_o.rdata = (!HIT_LAT2[0] || (rq_cnt_q[0] != 2'd0)) ? rq_q[0][0] : fast_data[0];
     assign icache_rsp_o.bvalid = 1'b0;  // posted stores, no B channel
 
     assign dcache_rsp_o.wready = tag_init_done && !fi_hold &&
         (slot_outstanding[1] < 3'(SKID_DEPTH[1])) && !nc_busy[1] &&
         !((acc_tgt[1] != TGT_CACHE) && (slot_outstanding[1] != 3'd0));
-    assign dcache_rsp_o.rvalid = (rq_cnt_q[1] != 2'd0) && !rq_blk_q[1][0];
-    assign dcache_rsp_o.rdata = rq_q[1][0];
+    assign dcache_rsp_o.rvalid = ((rq_cnt_q[1] != 2'd0) && !rq_blk_q[1][0]) || fast_v[1];
+    assign dcache_rsp_o.rdata = (!HIT_LAT2[1] || (rq_cnt_q[1] != 2'd0)) ? rq_q[1][0] : fast_data[1];
     assign dcache_rsp_o.bvalid = 1'b0;  // posted stores, no B channel
 
 `ifdef VERILATOR
@@ -2333,6 +2561,129 @@ module cache_cntrl #(
                     else $fatal(1, "cache_cntrl: depth-1 port %0d occupied slot 1", c);
                     assert (rq_cnt_q[c] <= 2'd1)
                     else $fatal(1, "cache_cntrl: depth-1 port %0d queued %0d", c, rq_cnt_q[c]);
+                end
+            end
+        end
+    end
+
+    // HIT_LAT2 (D79). (1) A prediction is a hit, in the predicted way, and
+    // the response delivered early is exactly the one the 3-cycle path
+    // queues in the same cycle (same data, same slot). (2) Responses reach
+    // the requester in accept order on both ports, whichever path carried
+    // them: every accepted read gets a sequence number at its skid insert,
+    // the number rides the slot and the queue entry, and each delivered
+    // response (rvalid && rready) must carry the next number. The mirror
+    // below follows the rq_q update branch for branch.
+    int unsigned vs_acc_q[N_CACHE];
+    int unsigned vs_pop_q[N_CACHE];
+    int unsigned vs_slot_q[N_CACHE][N_SLOT];
+    int unsigned vs_rq_q[N_CACHE][N_SLOT];
+    int unsigned vs_push[N_CACHE];
+    int unsigned vs_fsm[N_CACHE];
+    int unsigned vs_out[N_CACHE];
+    longint unsigned vs_fast_cnt_q[N_CACHE];  // early deliveries (statistics for the testbenches)
+    longint unsigned vs_hit_cnt_q[N_CACHE];  // load hits answered by the tag compare
+    longint unsigned vs_pred_cnt_q[N_CACHE];  // loads predicted a hit
+    // Coverage report at the end of a run (sim only; the yosys paths, which
+    // define VERILATOR too, read no `final`).
+`ifndef NO_SIM_PLUSARGS
+    final begin
+        if (HIT_LAT2 != 2'b00)
+            $display(
+                "cache_cntrl HIT_LAT2 early/pred/load-hits: I %0d %0d %0d, D %0d %0d %0d",
+                vs_fast_cnt_q[0],
+                vs_pred_cnt_q[0],
+                vs_hit_cnt_q[0],
+                vs_fast_cnt_q[1],
+                vs_pred_cnt_q[1],
+                vs_hit_cnt_q[1]
+            );
+    end
+`endif
+    always_comb begin
+        for (int c = 0; c < N_CACHE; c++) begin
+            vs_push[c] = nc_push[c] ? vs_slot_q[c][nc_sel[c]] : vs_slot_q[c][slot_rsp_sel[c]];
+            vs_fsm[c]  = vs_slot_q[c][fsm_unstall_slot];
+            vs_out[c]  = (rq_cnt_q[c] != 2'd0) ? vs_rq_q[c][0] : vs_push[c];
+        end
+    end
+    always_ff @(posedge clk_i) begin
+        if (!rstn_i) begin
+            for (int c = 0; c < N_CACHE; c++) begin
+                vs_acc_q[c]      <= 0;
+                vs_pop_q[c]      <= 0;
+                vs_fast_cnt_q[c] <= 0;
+                vs_hit_cnt_q[c]  <= 0;
+                vs_pred_cnt_q[c] <= 0;
+            end
+        end else begin
+            for (int c = 0; c < N_CACHE; c++) begin
+                if (!HIT_LAT2[c]) begin
+                    assert (!fast_v[c] && !pred_q[c])
+                    else $fatal(1, "cache_cntrl: HIT_LAT2[%0d]=0 but the early path fired", c);
+                end
+                if (pred_q[c]) begin
+                    assert (cache_rsp_pulse[c] && cache_hit_pulse[c] && way_hit[c][pred_way_q[c]])
+                    else
+                        $fatal(
+                            1,
+                            "cache_cntrl: port %0d predicted a hit in way %0d, tag answer says %b",
+                            c,
+                            pred_way_q[c],
+                            way_hit[c]
+                        );
+                end
+                assert (fast_v[c] == (pred_q[c] && cache_rsp_pulse[c] && !cmp_we_q[c] &&
+                                      (rq_cnt_q[c] == 2'd0) && !older_miss[c] && !fsm_unstall[c]))
+                else $fatal(1, "cache_cntrl: port %0d early rvalid differs from its full form", c);
+                if (fast_v[c]) begin
+                    assert (cache_push[c] && !nc_push[c] && (fast_data[c] == cache_push_data[c]))
+                    else
+                        $fatal(
+                            1, "cache_cntrl: port %0d early response differs from the queued one", c
+                        );
+                end
+                if (fast_v[c]) vs_fast_cnt_q[c] <= vs_fast_cnt_q[c] + 1;
+                if (pred_q[c]) vs_pred_cnt_q[c] <= vs_pred_cnt_q[c] + 1;
+                if (cache_hit_pulse[c] && !cmp_we_q[c]) vs_hit_cnt_q[c] <= vs_hit_cnt_q[c] + 1;
+
+                if (slot_insert[c] && !insert_req[c].we) begin
+                    vs_slot_q[c][slot_free[c]] <= vs_acc_q[c];
+                    vs_acc_q[c]                <= vs_acc_q[c] + 1;
+                end
+                if (cache_pop[c]) begin
+                    assert (vs_out[c] == vs_pop_q[c])
+                    else
+                        $fatal(
+                            1,
+                            "cache_cntrl: port %0d delivered response #%0d, expected #%0d",
+                            c,
+                            vs_out[c],
+                            vs_pop_q[c]
+                        );
+                    vs_pop_q[c] <= vs_pop_q[c] + 1;
+                end
+                // Mirror of the rq_q update (same branches, same order).
+                if (fsm_unstall[c]) begin
+                    if (fsm_rsp_push[c]) begin
+                        if (cache_pop[c]) begin
+                            vs_rq_q[c][0] <= vs_fsm[c];
+                        end else if ((SKID_DEPTH[c] == 1) || (rq_cnt_q[c] == 2'd0)) begin
+                            vs_rq_q[c][0] <= vs_fsm[c];
+                        end else if (!rq_blk_q[c][0]) begin
+                            vs_rq_q[c][1] <= vs_fsm[c];
+                        end else begin
+                            vs_rq_q[c][1] <= vs_rq_q[c][0];
+                            vs_rq_q[c][0] <= vs_fsm[c];
+                        end
+                    end
+                end else if (cache_push[c] && cache_pop[c]) begin
+                    vs_rq_q[c][0] <= vs_push[c];
+                end else if (cache_push[c]) begin
+                    if ((SKID_DEPTH[c] == 1) || (rq_cnt_q[c] == 2'd0)) vs_rq_q[c][0] <= vs_push[c];
+                    else vs_rq_q[c][1] <= vs_push[c];
+                end else if (cache_pop[c]) begin
+                    if (SKID_DEPTH[c] > 1) vs_rq_q[c][0] <= vs_rq_q[c][1];
                 end
             end
         end

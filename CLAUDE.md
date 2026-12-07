@@ -465,6 +465,27 @@ register, bypass) costs one cycle more. `in_v_q` counts as outstanding,
 an uncached `in_q` holds the cached ready low (`in_nc`), and fence.i waits
 for `in_q` to drain; `sim_top` Phase Q checks the last two.
 
+`HIT_LAT2` (2 bits, [0] = I port, [1] = D port; default 0; yarv-uc D79,
+2026-12-07) cuts a cached LOAD hit on that port to 2 cycles
+accept->rvalid when a small per-cache line table (`pe_*`,
+`HIT_PRED_N` = 8 entries of {set, tag, way}) vouches for it at lookup
+launch: the prediction is registered (`pred_q`, `pred_way_q`) and in the
+tag-answer cycle the response goes straight to the requester (rvalid =
+`pred_q` + queue-state flops; rdata = the predicted way's data macro output
+through a flop-selected mux) instead of through the response queue. The
+tag compare still runs and still pushes the queue, so a response the
+requester does not take that cycle is delivered from the queue next cycle,
+unchanged. The table is filled by hits and by the refill tag write, cleared
+by the tag sweep and fence.i, and a refill kills the entry naming its
+(set, victim way); lookups are gated for the whole refill, so no prediction
+is made against a slot being overwritten. The live request address never
+reaches a macro. With 0 the design is bit-for-bit the old one (sim_top
+output identical). VERILATOR asserts: a prediction is a hit in the
+predicted way, the early response equals the queued one, the early rvalid
+equals its full form, and every port delivers responses in accept order
+(sequence numbers ride the slots and the queue). `make -C sim run
+VPARAMS=-GHIT_LAT2=3` runs the testbench with both ports on.
+
 ## Current state / known TODOs
 
 Hit *detection* is combinational (parallel tag compare) and never enters
